@@ -111,8 +111,8 @@ class RankedChunk:
     chunk_id: str
     doc_id: str
     source_filename: str
-    pdf_sha256: str
-    page: int
+    pdf_sha256: str | None
+    page: int | None
     heading_path: tuple[str, ...]
     source_text: str
     chunk_text: str
@@ -148,13 +148,21 @@ def rerank_indices(items, count, limit):
     return result
 
 
+def document_filter(doc_id):
+    return models.Filter(must=[models.FieldCondition(key="doc_id", match=models.MatchValue(value=doc_id))])
+
+
 class Retriever:
-    def __init__(self, reader, gemini, voyage_http, plan, collection, settings):
+    def __init__(self, reader, gemini, voyage_http, plan, collection, settings, *, doc_id=None):
         if collection != plan.collection:
             raise IndexingError("retriever requires the fingerprinted development collection")
         self.reader, self.gemini, self.voyage_http = reader, gemini, voyage_http
         self.plan, self.collection, self.settings = plan, collection, settings
         self.chunks = {row["chunk_id"]: row for row in plan.chunks}
+        self.doc_id = doc_id
+        if doc_id is not None and any(row["doc_id"] != doc_id for row in plan.chunks):
+            raise IndexingError("retriever received chunks from outside the selected document")
+        self.scope = document_filter(doc_id) if doc_id is not None else None
         self.points = {point_id(key): key for key in self.chunks}
         self.gemini_attempts = Counter()
         self.voyage_attempts = 0
@@ -183,8 +191,12 @@ class Retriever:
         def query():
             budget = remaining_budget()
             options = {"timeout": max(1, math.ceil(budget))} if budget is not None else {}
+            fields = ["chunk_id", "index_fingerprint"]
+            if self.scope is not None:
+                options["query_filter"] = self.scope
+                fields.append("doc_id")
             return self.reader.query_points(
-                self.collection, limit=limit, with_payload=["chunk_id", "index_fingerprint"],
+                self.collection, limit=limit, with_payload=fields,
                 consistency=models.ReadConsistencyType.ALL, **options, **kwargs,
             )
 
@@ -199,6 +211,7 @@ class Retriever:
             if (
                 chunk is None or not isinstance(payload, dict) or payload.get("chunk_id") != chunk
                 or payload.get("index_fingerprint") != self.plan.index_fingerprint
+                or (self.doc_id is not None and payload.get("doc_id") != self.doc_id)
                 or type(point.score) not in (int, float) or not math.isfinite(point.score)
             ):
                 raise IndexingError(f"Qdrant {stage} search returned invalid score or provenance")
@@ -238,10 +251,11 @@ class Retriever:
             prefetch=[
                 models.Prefetch(
                     query=self.embedding(question) if vector is None else vector,
-                    using=contract.dense_vector, limit=self.settings.dense_k,
+                    using=contract.dense_vector, limit=self.settings.dense_k, filter=self.scope,
                 ),
                 models.Prefetch(
                     query=self._bm25_document(question), using=contract.sparse_vector, limit=self.settings.sparse_k,
+                    filter=self.scope,
                 ),
             ],
         )

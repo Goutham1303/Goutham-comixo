@@ -33,7 +33,13 @@ def collection_metadata(plan, qdrant, retries):
     config = provider_call(
         "Qdrant read candidate schema", lambda: qdrant.get_collection(plan.collection), retries,
     ).config
-    contract = plan.contract
+    check_vector_schema(config, plan.contract)
+    if not isinstance(config.metadata, dict) or config.metadata.get(OWNERSHIP) != ownership(plan):
+        raise IndexingError("candidate collection ownership metadata differs from this index version")
+    return config.metadata
+
+
+def check_vector_schema(config, contract):
     dense, sparse = config.params.vectors, config.params.sparse_vectors
     if (
         not isinstance(dense, dict) or set(dense) != {contract.dense_vector}
@@ -44,9 +50,6 @@ def collection_metadata(plan, qdrant, retries):
         or sparse[contract.sparse_vector].modifier != models.Modifier.IDF
     ):
         raise IndexingError("candidate vector schema differs from the index contract")
-    if not isinstance(config.metadata, dict) or config.metadata.get(OWNERSHIP) != ownership(plan):
-        raise IndexingError("candidate collection ownership metadata differs from this index version")
-    return config.metadata
 
 
 def verify_vectors(point, contract):
@@ -62,9 +65,11 @@ def verify_vectors(point, contract):
         raise IndexingError("candidate point has an invalid sparse vector")
 
 
-def inventory(plan, qdrant, expected, retries, *, require_complete):
+def inventory(plan, qdrant, expected, retries, *, require_complete, scope=None):
+    count_options = {"count_filter": scope} if scope is not None else {}
+    scroll_options = {"scroll_filter": scope} if scope is not None else {}
     total = provider_call(
-        "Qdrant count candidate points", lambda: qdrant.count(plan.collection, exact=True), retries,
+        "Qdrant count candidate points", lambda: qdrant.count(plan.collection, exact=True, **count_options), retries,
     ).count
     if total > len(expected):
         raise IndexingError("candidate collection has more points than the expected inventory")
@@ -75,7 +80,7 @@ def inventory(plan, qdrant, expected, retries, *, require_complete):
             "Qdrant scroll candidate inventory",
             lambda cursor=cursor: qdrant.scroll(
                 plan.collection, offset=cursor, limit=SCROLL_SIZE, with_payload=True, with_vectors=True,
-                consistency=models.ReadConsistencyType.ALL,
+                consistency=models.ReadConsistencyType.ALL, **scroll_options,
             ),
             retries,
         )

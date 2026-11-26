@@ -1,7 +1,6 @@
 """Loopback-only document chat powered by the Cookr LangGraph service."""
 
 import asyncio
-import hashlib
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -18,44 +17,16 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from cookr_studio.documents import MAX_BYTES, extract_pdf
 from cookr_studio.search import DocumentSearch
 
 STATIC = Path(__file__).with_name("static")
-MAX_BYTES = 12 * 1024 * 1024
-MAX_PAGES = 100
-MAX_TEXT = 350_000
 MAX_DOCUMENTS = 4
 
 
 def extract(data, filename, document_id):
-    from rag.ingestion.chunk import build_chunks, fingerprint
-    from rag.ingestion.parse import Block, Page
-
-    digest = hashlib.sha256(data).hexdigest()
-    pages = []
-    physical_pages = []
-    size = 0
-    with pymupdf.open(stream=data, filetype="pdf") as pdf:
-        if pdf.needs_pass or not 1 <= len(pdf) <= MAX_PAGES:
-            raise ValueError("Use an unlocked PDF with 1–100 pages.")
-        page_count = len(pdf)
-        for page in pdf:
-            text = page.get_text(sort=True).strip()
-            size += len(text)
-            if size > MAX_TEXT:
-                raise ValueError("This PDF has too much text for this workspace. Upload a shorter section.")
-            blocks = tuple(Block(block.strip()) for block in text.split("\n\n") if block.strip())
-            if blocks:
-                # Chunker validates sequential input pages; restore the physical page below.
-                pages.append(Page(len(pages) + 1, text, blocks))
-                physical_pages.append(page.number + 1)
-    if not pages:
-        raise ValueError("No selectable text found. Upload a text PDF or run OCR first.")
-    manifest = {"doc_id": str(document_id), "filename": filename, "sha256": digest, "page_count": len(pages)}
-    rows = build_chunks(pages, manifest, fingerprint({"studio": 1}))
-    for row in rows:
-        row["page"] = physical_pages[row["page"] - 1]
-    return DocumentSearch(rows), page_count, page_count - len(pages)
+    document = extract_pdf(data, filename, document_id)
+    return DocumentSearch(document.rows), document.pages, document.skipped
 
 
 @asynccontextmanager

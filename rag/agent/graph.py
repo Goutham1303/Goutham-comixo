@@ -57,7 +57,12 @@ class Turn:
 
     def ask(self, stage, instruction, schema, data):
         self.guard()
-        return self.model.ask(stage, prompts.RULES + instruction, schema, data, self)
+        rules = prompts.UPLOAD_RULES if self.uploaded_document else prompts.RULES
+        return self.model.ask(stage, rules + instruction, schema, data, self)
+
+    @property
+    def uploaded_document(self):
+        return getattr(self.retriever, "doc_id", None) is not None
 
     @property
     def minimum_attempt_seconds(self):
@@ -205,7 +210,7 @@ def assess(state, turn):
     evidence = state["evidence"]
     diagnostic = turn.local_diagnostic
     if diagnostic is not None:
-        diagnostic["assessment_pages"] = sorted({hit.page for hit in evidence.values()})
+        diagnostic["assessment_pages"] = sorted({hit.page for hit in evidence.values() if hit.page is not None})
         diagnostic["supported_parts"] = []
         diagnostic["missing_parts"] = []
     previous = state.get("previous")
@@ -303,7 +308,8 @@ def validate(state, turn):
             "label": "Repair" if state["repair"] else "Original",
             "claims": [
                 {"text": claim.text, "pages": sorted({
-                    evidence[source.evidence_id].page for source in claim.sources if source.evidence_id in evidence
+                    evidence[source.evidence_id].page for source in claim.sources
+                    if source.evidence_id in evidence and evidence[source.evidence_id].page is not None
                 })}
                 for claim in claims
             ],
@@ -375,6 +381,8 @@ def finish(state, turn):
         outcome, text = "clarification", state["clarification"]
     elif not state.get("valid"):
         outcome, text = "insufficient_evidence", ABSTAIN
+        if turn.uploaded_document:
+            text = "I couldn't find enough information in the selected document to answer this question."
     else:
         outcome = state["assessment"].outcome
         claims = state["draft"].claims
@@ -382,7 +390,8 @@ def finish(state, turn):
         if outcome == "partial_answer":
             missing = state["assessment"].missing_details
             text += "\n\nThe document does not establish " + "; ".join(missing).rstrip(".") + "."
-            text += " Confirm these details with Cookr."
+            contact = "the document owner" if turn.uploaded_document else "Cookr"
+            text += f" Confirm these details with {contact}."
         keys = dict.fromkeys(source.evidence_id for claim in claims for source in claim.sources)
         for key in keys:
             hit = state["evidence"][key]

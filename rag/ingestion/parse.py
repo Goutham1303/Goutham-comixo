@@ -21,6 +21,7 @@ class Block:
     level: int = 0
     table: int | None = None
     columns: tuple[str, ...] = ()
+    heading: str | None = None
 
 
 @dataclass(frozen=True)
@@ -30,10 +31,11 @@ class Page:
     blocks: tuple[Block, ...]
     ocr: bool = False
     warnings: tuple[str, ...] = ()
+    separator: str = "\n\n"
 
     @property
     def source(self):
-        return "\n\n".join(block.text for block in self.blocks)
+        return self.separator.join(block.text for block in self.blocks)
 
 
 @dataclass(frozen=True)

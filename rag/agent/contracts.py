@@ -26,8 +26,8 @@ class ChatRequest(StrictModel):
 class Citation(StrictModel):
     doc_id: str
     source_filename: str
-    pdf_sha256: str
-    page: int = Field(ge=1)
+    pdf_sha256: str | None
+    page: int | None = Field(ge=1)
     heading_path: tuple[str, ...]
     chunk_id: str
 

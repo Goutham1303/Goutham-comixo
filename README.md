@@ -60,6 +60,31 @@ From a second PowerShell terminal at the repository root, explicitly run the liv
 .\.venv\Scripts\python.exe -m scripts.studio_smoke --live --port 8000
 ```
 
+## Cookr Cloud Studio document uploads
+
+At `http://127.0.0.1:8000`, select a text PDF or UTF-8 `.md` file up to 12 MB. Chat becomes available when the document shows **Ready**. The original Cookr PDF opens immediately on its pinned index. Other documents use `cookr_studio_uploads_v1`. The development Qdrant key needs permission to create that collection and its payload index and to read and write points. The cluster needs `qdrant/bm25` inference enabled. The configured Claude or Gemini text model still drafts and verifies answers.
+
+The local Studio session keeps track of selected files. After a server restart, select the same file again. The same filename and bytes reuse the existing index, and **Retry indexing** resumes a failed upload with the same document ID. Upload indexing sends document chunks to Gemini for embeddings and stores them in Qdrant Cloud.
+
+For one live upload-and-chat check, start Cloud Studio using the command above and run this in a second PowerShell terminal. It uploads a synthetic Markdown document and checks that the answer cites its heading without a page number.
+
+```powershell
+$base = 'http://127.0.0.1:8000'
+$headers = @{ Origin = $base; 'X-Cookr-Studio' = '1' }
+$doc = Invoke-RestMethod -Method Post -Uri "$base/api/documents?name=studio-upload-check.md" -Headers $headers -ContentType 'text/markdown' -Body "# Office hours`n`nThe office opens at 9:30 a.m. on weekdays."
+$uri = "$base/api/documents/$($doc.id)"
+for ($i = 0; $doc.status -eq 'Indexing' -and $i -lt 90; $i++) {
+    Start-Sleep -Seconds 1
+    $doc = Invoke-RestMethod -Uri $uri -Headers $headers
+}
+if ($doc.status -ne 'Ready') { throw "Upload status: $($doc.status)" }
+$headers['Idempotency-Key'] = [guid]::NewGuid().ToString()
+$answer = Invoke-RestMethod -Method Post -Uri "$uri/chat" -Headers $headers -ContentType 'application/json' -Body '{"question":"When does the office open on weekdays?"}'
+$citation = $answer.citations | Where-Object { $_.source_filename -eq 'studio-upload-check.md' -and $_.heading_path -contains 'Office hours' -and $null -eq $_.page }
+if ($answer.outcome -ne 'answer' -or $answer.text -notmatch '9:30' -or -not $citation) { throw 'Expected a verified office-hours answer with a Markdown citation.' }
+$answer | ConvertTo-Json -Depth 8
+```
+
 ## Offline evaluation
 
 The [evaluation README](evals/README.md) documents the PDF-backed golden cases, dataset validation and retrieval metrics.

@@ -52,11 +52,11 @@ def sections(page):
         if block.level:
             while path and path[-1][0] >= block.level:
                 path.pop()
-            path.append((block.level, normalize_whitespace(block.text)))
-        else:
+            path.append((block.level, normalize_whitespace(block.heading or block.text)))
+        elif block.text.strip():
             has_body = True
         table, columns = block.table, block.columns
-        offset += len(block.text) + (2 if index + 1 < len(page.blocks) else 0)
+        offset += len(block.text) + (len(page.separator) if index + 1 < len(page.blocks) else 0)
         ends.append(offset)
     if ends:
         yield Section(tuple(text for _, text in path), start, tuple(ends), columns)

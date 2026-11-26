@@ -2,6 +2,7 @@ const byId = (id) => document.getElementById(id);
 const fileInput = byId("file");
 const question = byId("question");
 const transcript = byId("transcript");
+const cloudStudio = document.body.dataset.cloudStudio === "true";
 let documentInfo = null;
 let thread = null;
 let sourceUrl = null;
@@ -14,11 +15,14 @@ function notice(message) {
 }
 
 function refresh() {
-  question.disabled = busy || !documentInfo;
-  byId("send").disabled = busy || !documentInfo || !question.value.trim();
+  const ready = documentInfo && (!documentInfo.status || documentInfo.status === "Ready");
+  question.disabled = busy || !ready;
+  byId("send").disabled = busy || !ready || !question.value.trim();
   byId("upload").disabled = busy;
   byId("drop").disabled = busy;
-  byId("new-chat").disabled = busy || !documentInfo;
+  byId("new-chat").disabled = busy || !ready;
+  byId("retry-index").hidden = documentInfo?.status !== "Failed";
+  byId("retry-index").disabled = busy;
 }
 
 function resetChat() {
@@ -46,29 +50,53 @@ async function request(url, options) {
   return data;
 }
 
+function showDocument(data) {
+  documentInfo = data;
+  byId("top-status").textContent = data.filename;
+  byId("filename").textContent = data.filename;
+  byId("document").querySelector(".file-icon").textContent = data.pages == null ? "MD" : "PDF";
+  const size = data.pages == null ? "Markdown" : data.pages + (data.pages === 1 ? " page" : " pages");
+  byId("pages").textContent = data.status ? data.status + " · " + size : size;
+  byId("document").hidden = false;
+  byId("drop").hidden = true;
+  byId("starters").hidden = Boolean(data.status && data.status !== "Ready");
+  question.placeholder = data.pages == null ? "Ask about this Markdown document…" : "Ask about this PDF…";
+  refresh();
+}
+
+async function waitForIndex(data) {
+  showDocument(data);
+  while (data.status === "Indexing") {
+    notice("Indexing the selected document…");
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    data = await request("/api/documents/" + data.id, {method: "GET", cache: "no-store"});
+    showDocument(data);
+  }
+  if (data.status === "Failed") {
+    notice("Indexing failed. Check the cloud settings, then retry indexing.");
+  } else {
+    notice(data.skipped ? data.skipped + " page(s) had no selectable text and were skipped." : "");
+  }
+}
+
 async function loadFile(file) {
   if (!file || busy) return;
-  if (!file.name.toLowerCase().endsWith(".pdf")) return notice("Choose a PDF file.");
-  if (file.size > 12 * 1024 * 1024) return notice("Choose a PDF up to 12 MB.");
+  const pdf = file.name.toLowerCase().endsWith(".pdf");
+  if (!pdf && !(cloudStudio && file.name.toLowerCase().endsWith(".md"))) {
+    return notice(cloudStudio ? "Choose a PDF or Markdown (.md) file." : "Choose a PDF file.");
+  }
+  if (file.size > 12 * 1024 * 1024) return notice("Choose a file up to 12 MB.");
   busy = true;
   refresh();
-  notice("Reading PDF…");
+  notice("Reading the document…");
   try {
     const data = await request("/api/documents?name=" + encodeURIComponent(file.name), {
-      headers: {"Content-Type": "application/pdf"}, body: file,
+      headers: {"Content-Type": pdf ? "application/pdf" : "text/markdown"}, body: file,
     });
-    documentInfo = data;
     if (sourceUrl) URL.revokeObjectURL(sourceUrl);
-    sourceUrl = URL.createObjectURL(file);
+    sourceUrl = data.pages == null ? null : URL.createObjectURL(file.slice(0, file.size, "application/pdf"));
     resetChat();
-    byId("top-status").textContent = data.filename;
-    byId("filename").textContent = data.filename;
-    byId("pages").textContent = data.pages + (data.pages === 1 ? " page" : " pages");
-    byId("document").hidden = false;
-    byId("drop").hidden = true;
-    byId("starters").hidden = false;
-    question.placeholder = "Ask about this PDF…";
-    if (data.skipped) notice(data.skipped + " page(s) had no selectable text and were skipped.");
+    await waitForIndex(data);
   } catch (error) {
     notice(error.message);
   } finally {
@@ -79,14 +107,19 @@ async function loadFile(file) {
   }
 }
 
-function pdfPageLink(citation, pdfUrl) {
-  const link = document.createElement("a");
-  link.textContent = "PDF page " + citation.page;
-  link.href = pdfUrl + "#page=" + citation.page;
-  link.target = "_blank";
-  link.rel = "noopener noreferrer";
-  link.title = citation.source_filename;
-  return link;
+function sourceCitation(citation, pdfUrl) {
+  const pdf = citation.page != null;
+  const element = document.createElement(pdf ? "a" : "span");
+  const heading = (citation.heading_path ?? []).map((name) => name.trim()).filter(Boolean).join(" › ");
+  const label = pdf ? "PDF page " + citation.page : citation.source_filename;
+  element.textContent = heading ? label + " · " + heading : label;
+  if (pdf) {
+    element.href = pdfUrl + "#page=" + citation.page;
+    element.target = "_blank";
+    element.rel = "noopener noreferrer";
+    element.title = citation.source_filename;
+  }
+  return element;
 }
 
 function addMessage(role, text, citations = []) {
@@ -103,7 +136,7 @@ function addMessage(role, text, citations = []) {
     const sources = document.createElement("div");
     sources.className = "sources";
     for (const citation of citations) {
-      sources.append(pdfPageLink(citation, sourceUrl));
+      sources.append(sourceCitation(citation, sourceUrl));
     }
     row.append(sources);
   }
@@ -116,33 +149,31 @@ function addExcerptAction(message, documentId, pdfUrl, text) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "excerpt-action";
-  button.textContent = "Show PDF excerpts";
+  const kind = pdfUrl ? "PDF" : "Markdown";
+  button.textContent = "Show " + kind + " excerpts";
   const panel = document.createElement("section");
   panel.className = "excerpt-panel";
   panel.setAttribute("aria-live", "polite");
   button.addEventListener("click", async () => {
     button.disabled = true;
-    panel.textContent = "Searching this PDF…";
+    panel.textContent = "Searching this " + kind + " document…";
     try {
       const data = await request("/api/documents/" + documentId + "/excerpts", {
         headers: {"Content-Type": "application/json"}, body: JSON.stringify({question: text}),
       });
       if (!message.isConnected) return;
       const label = document.createElement("strong");
-      label.textContent = "PDF excerpts · Local text search";
+      label.textContent = kind + " excerpts · Local text search";
       panel.replaceChildren(label);
       if (!data.excerpts.length) {
         const empty = document.createElement("p");
-        empty.textContent = "No relevant excerpts were found in this PDF.";
+        empty.textContent = "No relevant excerpts were found in this document.";
         panel.append(empty);
       }
       for (const excerpt of data.excerpts) {
         const sources = document.createElement("div");
         sources.className = "sources";
-        const link = pdfPageLink(excerpt, pdfUrl);
-        const heading = excerpt.heading_path.join(" › ");
-        link.textContent = "PDF page " + excerpt.page + (heading ? " · " + heading : "");
-        sources.append(link);
+        sources.append(sourceCitation(excerpt, pdfUrl));
         const quote = document.createElement("blockquote");
         quote.textContent = excerpt.text;
         panel.append(sources, quote);
@@ -160,7 +191,7 @@ function addExcerptAction(message, documentId, pdfUrl, text) {
 async function send(event) {
   event.preventDefault();
   const text = question.value.trim();
-  if (!text || busy || !documentInfo) return;
+  if (!text || busy || !documentInfo || (documentInfo.status && documentInfo.status !== "Ready")) return;
   busy = true;
   notice("");
   byId("welcome").hidden = true;
@@ -198,6 +229,19 @@ async function send(event) {
 }
 
 byId("upload").addEventListener("click", () => fileInput.click());
+byId("retry-index").addEventListener("click", async () => {
+  if (busy || documentInfo?.status !== "Failed") return;
+  busy = true;
+  refresh();
+  try {
+    await waitForIndex(await request("/api/documents/" + documentInfo.id + "/retry", {}));
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    busy = false;
+    refresh();
+  }
+});
 byId("drop").addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", () => loadFile(fileInput.files[0]));
 byId("new-chat").addEventListener("click", resetChat);

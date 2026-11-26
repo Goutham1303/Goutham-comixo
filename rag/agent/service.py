@@ -6,16 +6,16 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from time import monotonic
 
+from anthropic import Anthropic
 from langfuse import Langfuse
 from langgraph.errors import GraphRecursionError
-from anthropic import Anthropic
-from rag.agent.anthropic_chat import AnthropicChat
 from openai import OpenAI
 from psycopg import Error
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from evals.validate import MANIFEST_PATH
+from rag.agent.anthropic_chat import AnthropicChat
 from rag.agent.errors import ChatError, deadline_error
 from rag.agent.gemini import Gemini, service_provider_error
 from rag.agent.graph import Turn, answer
@@ -33,6 +33,7 @@ from rag.indexing.providers import (
     provider_call,
     qdrant_client,
 )
+from rag.indexing.uploads import UploadIndex
 from rag.retrieval.search import (
     ReadOnlyQdrant,
     Retriever,
@@ -54,16 +55,17 @@ def trace_id_for(request_id, thread_id):
 
 class ChatService:
     def __init__(self, threads, model, retriever_factory, *, deadline=30, recursion_limit=16,
-                 collection=None, tracer=None, embedding_model=None):
+                 collection=None, tracer=None, embedding_model=None, uploads=None):
         self.threads, self.model, self.retriever_factory = threads, model, retriever_factory
         self.deadline, self.recursion_limit = deadline, recursion_limit
         self.collection, self.tracer, self.embedding_model = collection, tracer, embedding_model
+        self.uploads = uploads
 
     def record(self, turn, result, error, telemetry):
         embedding_attempts = sum(getattr(turn.retriever, "gemini_attempts", {}).values())
         qdrant_attempts = getattr(getattr(turn.retriever, "reader", None), "attempts", {}).get("query_points", 0)
         metadata = {
-            "request_id": str(turn.request_id), "collection": self.collection,
+            "request_id": str(turn.request_id), "collection": getattr(turn.retriever, "collection", self.collection),
             "outcome": result.outcome if result else error,
             "resolution": turn.resolution,
             "failed_stage": turn.failed_stage,
@@ -127,7 +129,7 @@ class ChatService:
             return
 
     def run(self, owner, request, request_id, *, deadline=None, prior_turns=None, telemetry=None, local_diagnostic=None,
-            combined_answer=False, skip_partial_rewrite=False):
+            combined_answer=False, skip_partial_rewrite=False, retriever_factory=None):
         deadline = deadline if deadline is not None else monotonic() + self.deadline
         if deadline <= monotonic():
             raise deadline_error()
@@ -170,7 +172,8 @@ class ChatService:
                 if prior_turns is not None:
                     history = prior_turns
 
-                turn = Turn(self.model, self.retriever_factory(), request_id, thread.id, deadline,
+                factory = retriever_factory if retriever_factory is not None else self.retriever_factory
+                turn = Turn(self.model, factory(), request_id, thread.id, deadline,
                             local_diagnostic=local_diagnostic)
                 mark("turn_setup")
                 result = answer(request.question, history, turn, self.recursion_limit, combined_answer=combined_answer,
@@ -290,4 +293,5 @@ def live_service(*, persistent=True, threads=None, secondary_model=None):
             collection=collection,
             tracer=tracer,
             embedding_model=index.contract.embedding_model,
+            uploads=UploadIndex(qdrant, gemini, search),
         )

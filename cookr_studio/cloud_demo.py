@@ -5,26 +5,33 @@ import logging
 import os
 import re
 from contextlib import ExitStack, asynccontextmanager
+from dataclasses import dataclass
 from functools import cache
 from itertools import zip_longest
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from psycopg.conninfo import conninfo_to_dict
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from cookr_studio.documents import (
+    MAX_BYTES,
+    ExtractedDocument,
+    extract_markdown,
+    extract_pdf,
+)
 from cookr_studio.search import DocumentSearch, tokens
 from evals.validate import MANIFEST_PATH
+from rag.agent.anthropic_chat import AnthropicChat
 from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError
 from rag.agent.gemini import Gemini
-from rag.agent.anthropic_chat import AnthropicChat
 from rag.agent.service import live_service, trace_id_for
 from rag.agent.settings import GEMINI_MODEL_ID
 from rag.indexing.inputs import (
@@ -33,13 +40,13 @@ from rag.indexing.inputs import (
     IndexingError,
     load_index_input,
 )
+from rag.indexing.uploads import UPLOADS_COLLECTION
 from rag.storage.chat import PostgresThreads
 
 STATIC = Path(__file__).resolve().with_name("static")
 PDF_NAME = "Cookr_Detailed_Website_Knowledge_Base.pdf"
 PDF_SHA256 = "36c2ca8a233403724b43a98395a144f417e32c98b8e60ec6dd975845390cf64b"
 PDF_PAGES = 27
-MAX_BYTES = 12 * 1024 * 1024
 DEV_COLLECTION = (
     "dev_docs_v_6854073d83d875f82346606d2a4566b20ec4702ad84ac3c019b0982723869995"
 )
@@ -82,7 +89,7 @@ def pinned_excerpt_search():
     return DocumentSearch(plan.chunks, tokenize=excerpt_tokens)
 
 
-def search_excerpts(question):
+def search_excerpts(question, search=None):
     rankings = []
     prior_topics = set()
     for clause in QUESTION_CONJUNCTION.split(question):
@@ -93,7 +100,9 @@ def search_excerpts(question):
         # A repeated subject supplies context when a new clause adds its own topic.
         qualifying = (topics - prior_topics) or topics or words
         prior_topics.update(topics)
-        rankings.append(pinned_excerpt_search().hybrid(
+        if search is None:
+            search = pinned_excerpt_search()
+        rankings.append(search.hybrid(
             clause, minimum_matches=min(2, len(qualifying)), qualifying_terms=qualifying,
             term_weights={DELIVERY_ROLE: 0.25},
         ))
@@ -108,8 +117,28 @@ def search_excerpts(question):
 def require_studio(request: Request) -> None:
     origin = request.headers.get("origin")
     expected = f"http://{request.headers.get('host', '')}"
-    if request.headers.get("x-cookr-studio") != "1" or origin != expected:
+    same_origin = origin == expected or (origin is None and request.method == "GET")
+    if request.headers.get("x-cookr-studio") != "1" or not same_origin:
         raise HTTPException(403, "Open the Studio directly from its local address.")
+
+
+@dataclass
+class StudioDocument:
+    id: UUID
+    filename: str
+    status: str
+    extracted: ExtractedDocument | None = None
+
+    def describe(self):
+        return {
+            "id": str(self.id), "filename": self.filename, "status": self.status,
+            "pages": self.extracted.pages if self.extracted else PDF_PAGES,
+            "skipped": self.extracted.skipped if self.extracted else 0,
+        }
+
+    @property
+    def collection(self):
+        return UPLOADS_COLLECTION if self.extracted else DEV_COLLECTION
 
 
 def create_app(service_factory=live_service) -> FastAPI:
@@ -124,7 +153,8 @@ def create_app(service_factory=live_service) -> FastAPI:
             app.state.resources = stack
             app.state.service = None
             app.state.setup_lock = Lock()
-            app.state.documents = set()
+            app.state.documents = {}
+            app.state.documents_lock = Lock()
             if warm_neon:
                 started = perf_counter()
                 try:
@@ -167,19 +197,42 @@ def create_app(service_factory=live_service) -> FastAPI:
                     app.state.service = service
             return app.state.service
 
+    def get_document(document_id, *, require_ready=False):
+        with app.state.documents_lock:
+            document = app.state.documents.get(document_id)
+            if document is None:
+                raise HTTPException(404, "Upload the document to start a session.")
+            if require_ready and document.status != "Ready":
+                raise HTTPException(409, "Wait for the selected document to finish indexing.")
+            return document
+
+    def index_document(document):
+        try:
+            cloud_service().uploads.index(str(document.id), document.extracted.rows)
+            status = "Ready"
+        except Exception as exc:
+            LOG.warning("Studio upload indexing failed (%s)", type(exc).__name__)
+            status = "Failed"
+        with app.state.documents_lock:
+            document.status = status
+
     @app.get("/", response_class=HTMLResponse)
     def home():
         html = (STATIC / "index.html").read_text(encoding="utf-8")
         return (
             html.replace("/assets/studio.js", "/cloud-studio.js")
             .replace("</head>", '<link rel="stylesheet" href="/cloud-studio.css">\n</head>')
+            .replace("<body>", '<body data-cloud-studio="true">')
             .replace("Local workspace", "Cloud-backed demo")
+            .replace("Upload PDF", "Upload document")
+            .replace("PDF · Up to 12 MB", "PDF or Markdown · Up to 12 MB")
+            .replace('accept="application/pdf,.pdf"', 'accept="application/pdf,.pdf,text/markdown,.md"')
             .replace(
                 "Upload a PDF and ask a question. Cookr searches the document and cites the pages it uses.",
-                "Upload the indexed Cookr PDF. Ask a question and open a cited page to check the answer.",
+                "Upload a PDF or Markdown document. Ask a question and check the cited source.",
             )
-            .replace("Drop a PDF here", "Drop the Cookr PDF here")
-            .replace("What is this document about?", "Who is the CEO of Cookr?")
+            .replace("Drop a PDF here", "Drop a PDF or Markdown file here")
+            .replace("Upload a PDF to start", "Upload a document to start")
             .replace(
                 "Relevant excerpts are sent to Gemini",
                 "Qdrant retrieval · Neon history · Langfuse tracing",
@@ -197,11 +250,6 @@ def create_app(service_factory=live_service) -> FastAPI:
     if (answer.cloud) renderCloudActivity(message, answer.cloud);
     transcript.scrollTop = transcript.scrollHeight;
 """)
-        source = source.replace('  link.textContent = "PDF page " + citation.page;', """
-  const headings = (citation.heading_path ?? []).map((heading) => heading.trim()).filter(Boolean);
-  const pageLabel = "PDF page " + citation.page;
-  link.textContent = headings.length ? pageLabel + " · " + headings.join(" › ") : pageLabel;
-""")
         return Response(source + ANALYTICS_JS, media_type="text/javascript",
                         headers={"Cache-Control": "no-cache"})
 
@@ -214,20 +262,55 @@ def create_app(service_factory=live_service) -> FastAPI:
         return Response(status_code=204)
 
     @app.post("/api/documents", status_code=201)
-    async def select_document(request: Request):
+    async def select_document(request: Request, background: BackgroundTasks, name: str = ""):
         require_studio(request)
-        digest = hashlib.sha256()
-        size = 0
+        body = bytearray()
         async for chunk in request.stream():
-            size += len(chunk)
-            if size > MAX_BYTES:
-                raise HTTPException(413, "Choose a PDF up to 12 MB.")
-            digest.update(chunk)
-        if digest.hexdigest() != PDF_SHA256:
-            raise HTTPException(422, f"Choose the original indexed {PDF_NAME}.")
-        document_id = uuid4()
-        app.state.documents.add(document_id)
-        return {"id": document_id, "filename": PDF_NAME, "pages": PDF_PAGES, "skipped": 0}
+            if len(body) + len(chunk) > MAX_BYTES:
+                raise HTTPException(413, "Choose a PDF or Markdown file up to 12 MB.")
+            body.extend(chunk)
+        digest = hashlib.sha256(body).hexdigest()
+        if digest == PDF_SHA256:
+            document = StudioDocument(uuid4(), PDF_NAME, "Ready")
+        else:
+            filename = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
+            suffix = Path(filename).suffix.lower()
+            if suffix not in {".pdf", ".md"} or any(ord(char) < 32 for char in filename) or len(filename) > 255:
+                raise HTTPException(422, "Choose a named PDF or Markdown (.md) file.")
+            document_id = uuid5(NAMESPACE_URL, f"urn:cookr:studio-uploads:v1:{digest}:{filename}")
+            with app.state.documents_lock:
+                existing = app.state.documents.get(document_id)
+                if existing is not None:
+                    return existing.describe()
+            extract = extract_pdf if suffix == ".pdf" else extract_markdown
+            try:
+                extracted = await run_in_threadpool(extract, bytes(body), filename, document_id)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+            document = StudioDocument(document_id, filename, "Indexing", extracted)
+        with app.state.documents_lock:
+            existing = app.state.documents.setdefault(document.id, document)
+            if existing is document and document.extracted is not None:
+                background.add_task(index_document, document)
+            return existing.describe()
+
+    @app.get("/api/documents/{document_id}")
+    def document_status(document_id: UUID, request: Request):
+        require_studio(request)
+        document = get_document(document_id)
+        with app.state.documents_lock:
+            return JSONResponse(document.describe(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/documents/{document_id}/retry", status_code=202)
+    def retry_index(document_id: UUID, request: Request, background: BackgroundTasks):
+        require_studio(request)
+        document = get_document(document_id)
+        with app.state.documents_lock:
+            if document.status != "Failed":
+                raise HTTPException(409, "Only failed indexing can be retried.")
+            document.status = "Indexing"
+        background.add_task(index_document, document)
+        return document.describe()
 
     @app.post("/api/documents/{document_id}/chat")
     def chat(
@@ -237,16 +320,18 @@ def create_app(service_factory=live_service) -> FastAPI:
         idempotency_key: UUID = Header(alias="Idempotency-Key"),
     ):
         require_studio(request)
-        if document_id not in app.state.documents:
-            raise HTTPException(404, "Upload the indexed Cookr PDF again to start a session.")
+        document = get_document(document_id, require_ready=True)
         telemetry = {}
         started = perf_counter()
         try:
             service = cloud_service()
             started = perf_counter()
+            options = {}
+            if document.extracted:
+                options["retriever_factory"] = lambda: service.uploads.retriever(str(document_id), document.extracted.rows)
             result = service.run(
                 f"cookr-studio:{document_id}", payload, idempotency_key, telemetry=telemetry,
-                combined_answer=combined_answer, skip_partial_rewrite=skip_partial_rewrite,
+                combined_answer=combined_answer, skip_partial_rewrite=skip_partial_rewrite, **options,
             )
         except ChatError as exc:
             return JSONResponse(
@@ -262,16 +347,16 @@ def create_app(service_factory=live_service) -> FastAPI:
             LOG.error("Cloud demo request failed (%s)", type(exc).__name__)
             raise HTTPException(503, "Cookr cloud chat is unavailable.") from None
         body = result.model_dump(mode="json")
-        body["cloud"] = cloud_activity(service, result, telemetry, perf_counter() - started)
+        body["cloud"] = cloud_activity(service, result, telemetry, perf_counter() - started, document.collection)
         return body
 
     @app.post("/api/documents/{document_id}/excerpts")
     def excerpts(document_id: UUID, payload: ChatRequest, request: Request):
         require_studio(request)
-        if document_id not in app.state.documents:
-            raise HTTPException(404, "Upload the indexed Cookr PDF again to start a session.")
+        document = get_document(document_id, require_ready=True)
         try:
-            hits = search_excerpts(payload.question)
+            search = DocumentSearch(document.extracted.rows, tokenize=excerpt_tokens) if document.extracted else None
+            hits = search_excerpts(payload.question, search)
         except IndexingError:
             raise HTTPException(503, "The pinned PDF excerpts are unavailable locally.") from None
         return JSONResponse({"excerpts": [
@@ -341,7 +426,7 @@ def cloud_error(exc, request_id, telemetry, seconds):
     return body
 
 
-def cloud_activity(service, result, telemetry, seconds):
+def cloud_activity(service, result, telemetry, seconds, collection):
     return {
         "seconds": round(seconds, 2),
         "text_provider": (
@@ -356,7 +441,7 @@ def cloud_activity(service, result, telemetry, seconds):
         "embedding_model": telemetry.get("embedding_model"),
         "embedding_attempts": telemetry.get("embedding_attempts"),
         "qdrant_search_attempts": telemetry.get("qdrant_search_attempts"),
-        "collection": service.collection,
+        "collection": collection,
         "thread_id": str(result.thread_id),
         "trace_id": trace_id_for(result.request_id, result.thread_id),
     }
@@ -456,6 +541,14 @@ ANALYTICS_CSS = """
   margin: .5rem 0 1rem;
   padding-left: .75rem;
   border-left: 2px solid #a9c2af;
+}
+.sources span {
+  color: #1c5143;
+  border: 1px solid #d3ddce;
+  border-radius: 7px;
+  padding: 6px 9px;
+  font-size: 12px;
+  background: #f1f5e8;
 }
 .cloud-activity {
   margin-top: 1rem;

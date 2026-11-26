@@ -1,0 +1,361 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Event
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pymupdf
+import pytest
+from fastapi.testclient import TestClient
+from qdrant_client import models
+
+from cookr_studio import cloud_demo
+from cookr_studio.search import DocumentSearch
+from evals.validate import CORPUS_DIR
+from rag.agent.anthropic_chat import AnthropicChat
+from rag.agent.gemini import Gemini
+from rag.agent.service import ChatService
+from rag.indexing.inputs import IndexContract, IndexingError, Settings
+from rag.indexing.uploads import UPLOADS_COLLECTION, UploadIndex
+from rag.retrieval.search import SearchSettings
+from rag.storage.chat import MemoryThreads
+
+HEADERS = {"Origin": "http://localhost", "X-Cookr-Studio": "1"}
+
+
+def make_pdf(sentence=None):
+    with pymupdf.open() as pdf:
+        pdf.new_page()
+        if sentence:
+            pdf.new_page().insert_text((72, 100), sentence)
+        return pdf.tobytes()
+
+
+class FakeQdrant:
+    def __init__(self):
+        self.info = None
+        self.points = {}
+        self.searches = []
+        self.writes = []
+        self.fail_write = None
+        self.foreign = None
+
+    def collection_exists(self, name):
+        assert name == UPLOADS_COLLECTION
+        return self.info is not None
+
+    def create_collection(self, name, *, vectors_config, sparse_vectors_config, metadata):
+        assert name == UPLOADS_COLLECTION
+        assert vectors_config["dense"].size == 768
+        assert vectors_config["dense"].distance == models.Distance.COSINE
+        assert sparse_vectors_config["bm25"].modifier == models.Modifier.IDF
+        config = SimpleNamespace(params=SimpleNamespace(vectors=vectors_config, sparse_vectors=sparse_vectors_config),
+                                 metadata=metadata)
+        self.info = SimpleNamespace(config=config, payload_schema={})
+        return True
+
+    def get_collection(self, name):
+        assert name == UPLOADS_COLLECTION
+        return self.info
+
+    def create_payload_index(self, name, field, *, field_schema, wait):
+        assert name == UPLOADS_COLLECTION and field == "doc_id" and wait
+        self.info.payload_schema[field] = SimpleNamespace(data_type=field_schema)
+        return SimpleNamespace(status=models.UpdateStatus.COMPLETED)
+
+    def scoped(self, name, scope):
+        assert name == UPLOADS_COLLECTION
+        field, = scope.must
+        assert field.key == "doc_id"
+        return [point for point in self.points.values() if point.payload["doc_id"] == field.match.value]
+
+    def count(self, name, *, count_filter, exact):
+        assert exact
+        return SimpleNamespace(count=len(self.scoped(name, count_filter)))
+
+    def scroll(self, name, *, scroll_filter, **kwargs):
+        return self.scoped(name, scroll_filter), None
+
+    def upsert(self, name, *, points, wait, update_mode):
+        assert name == UPLOADS_COLLECTION and wait and update_mode == models.UpdateMode.INSERT_ONLY
+        self.writes.append([str(point.id) for point in points])
+        if self.fail_write == len(self.writes):
+            raise IndexingError("Synthetic write interruption")
+        for point in points:
+            assert point.vector["bm25"].model == "qdrant/bm25"
+            assert len(point.vector["dense"]) == 768
+            assert str(point.id) not in self.points, "Retry rewrote an existing chunk"
+            self.points[str(point.id)] = SimpleNamespace(
+                id=point.id, payload=point.payload,
+                vector={"dense": point.vector["dense"], "bm25": models.SparseVector(indices=[1], values=[1.0])},
+            )
+        return SimpleNamespace(status=models.UpdateStatus.COMPLETED)
+
+    def query_points(self, name, *, prefetch, query_filter, with_payload, **kwargs):
+        assert kwargs["query"].fusion == models.Fusion.DBSF
+        assert [stage.using for stage in prefetch] == ["dense", "bm25"]
+        assert prefetch[1].query.model == "qdrant/bm25"
+        assert all(stage.filter == query_filter for stage in prefetch)
+        self.searches.append(query_filter.must[0].match.value)
+        points = self.scoped(name, query_filter) if self.foreign is None else [self.foreign]
+        return SimpleNamespace(points=[SimpleNamespace(
+            id=point.id, payload={key: point.payload[key] for key in with_payload}, score=1.0,
+        ) for point in points])
+
+
+@pytest.fixture
+def studio_uploads(monkeypatch, request):
+    for flag in ("WARM_NEON", "COMBINED_ANSWER", "SKIP_PARTIAL_REWRITE", "SECONDARY_MODEL"):
+        monkeypatch.delenv("COOKR_STUDIO_" + flag, raising=False)
+    qdrant = FakeQdrant()
+    embeddings, calls, pinned_queries, factory_calls, instructions = [], [], [], [], []
+    failure = {}
+
+    def embed_content(*, model, contents, config):
+        assert model == "gemini-embedding-001"
+        assert config.output_dimensionality == 768
+        embeddings.append((config.task_type, contents))
+        return SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0] * 768) for _ in contents])
+
+    def generate_content(*, contents, **kwargs):
+        instructions.append(kwargs.get("system") or kwargs["config"].system_instruction)
+        data = json.loads(contents)
+        if "history" in data:
+            calls.append("resolve")
+            result = {"action": "verbatim", "text": ""}
+        elif "claims" in data:
+            calls.append("verify")
+            result = {"supported": [not failure.get("verify")], "covered": [True], "missing_parts_are_requests": True}
+        elif "original_query" in data:
+            calls.append("rewrite")
+            result = {"query": "orbital findings"}
+        elif "supported_facts" in data:
+            calls.append("generate")
+            evidence = data["evidence"][0]
+            quote = evidence["source_text"].strip().splitlines()[-1]
+            result = {"claims": [{"text": quote, "sources": [
+                {"evidence_id": evidence["id"], "quote": "Invented evidence" if failure.get("quote") else quote},
+            ]}]}
+        else:
+            calls.append("assess")
+            enough = data["retrieval_query"] != "broader recovery"
+            facts = [{"statement": data["evidence"][0]["source_text"].strip().splitlines()[-1],
+                      "evidence_ids": [data["evidence"][0]["id"]]}] if enough else []
+            result = {"outcome": "answer" if enough else "insufficient_evidence", "clarification": "",
+                      "supported_facts": facts, "requested_details": []}
+        return SimpleNamespace(text=json.dumps(result), usage_metadata=None)
+
+    gemini = SimpleNamespace(models=SimpleNamespace(embed_content=embed_content, generate_content=generate_content))
+    uploads = UploadIndex(qdrant, gemini, SearchSettings(Settings(IndexContract(), 12, 0, None, None, None)))
+    threads = MemoryThreads()
+    threads.pool = SimpleNamespace(conninfo="host=fixture.neon.tech")
+    monkeypatch.setattr(cloud_demo, "PostgresThreads", MemoryThreads)
+
+    class PinnedRetriever:
+        def hybrid(self, question, *, fusion):
+            pinned_queries.append(question)
+            return DocumentSearch([{
+                "chunk_id": "pinned", "doc_id": "cookr", "source_filename": cloud_demo.PDF_NAME,
+                "pdf_sha256": cloud_demo.PDF_SHA256, "page": 3, "heading_path": ["Who runs Cookr?"],
+                "source_text": "Cookr names Praba as CEO.", "chunk_text": "Cookr names Praba as CEO.",
+            }]).hybrid(question, fusion=fusion)
+
+    def parse(**kwargs):
+        response = generate_content(contents=kwargs["messages"][0]["content"], system=kwargs["system"])
+        return SimpleNamespace(stop_reason="end_turn", usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+                               content=[SimpleNamespace(type="text", text=response.text)])
+
+    text_provider = getattr(request, "param", "Gemini")
+    if text_provider == "Claude":
+        adapter = AnthropicChat(SimpleNamespace(with_options=lambda **_: SimpleNamespace(
+            messages=SimpleNamespace(parse=parse),
+        )), "fixture-claude", 12, 0)
+    else:
+        adapter = Gemini(gemini, "fixture-generate", "fixture-verify", 12, 0)
+
+    service = ChatService(threads, adapter,
+                          PinnedRetriever, collection=cloud_demo.DEV_COLLECTION, tracer=object(), uploads=uploads)
+
+    @contextmanager
+    def factory(*, persistent):
+        assert persistent
+        factory_calls.append(True)
+        yield service
+
+    with TestClient(cloud_demo.create_app(factory), base_url="http://localhost") as client:
+        yield SimpleNamespace(client=client, qdrant=qdrant, embeddings=embeddings, calls=calls,
+                              pinned_queries=pinned_queries, factory_calls=factory_calls, index=uploads,
+                              failure=failure, text_provider=text_provider, instructions=instructions)
+
+
+def upload(studio, filename, content):
+    return studio.client.post("/api/documents", params={"name": filename}, headers=HEADERS, content=content)
+
+
+def status(studio, document_id):
+    return studio.client.get(f"/api/documents/{document_id}", headers={"X-Cookr-Studio": "1"}).json()["status"]
+
+
+def chat(studio, document_id, question="What is the finding?", *, thread_id=None):
+    return studio.client.post(f"/api/documents/{document_id}/chat", headers={**HEADERS, "Idempotency-Key": str(uuid4())},
+                              json={"question": question, "thread_id": thread_id})
+
+
+def excerpts(studio, document_id, question):
+    return studio.client.post(f"/api/documents/{document_id}/excerpts", headers=HEADERS, json={"question": question})
+
+
+def test_uploaded_pdf_and_markdown_citations_and_document_isolation(studio_uploads):
+    studio = studio_uploads
+    a_text = "The first orbital finding is a silver moon."
+    b_text = "The second orbital finding is a blue comet — café."
+    markdown = f"# Operations\r\n\r\nFindings\r\n--------\r\n\r\n{b_text}\r\n"
+    first = upload(studio, "moon.pdf", make_pdf(a_text))
+    second = upload(studio, "comet.MD", markdown.encode("utf-8"))
+    assert first.status_code == second.status_code == 201
+    a, b = (response.json() for response in (first, second))
+    assert a["status"] == b["status"] == "Indexing"
+    assert (a["pages"], a["skipped"], b["pages"]) == (2, 1, None)
+    assert status(studio, a["id"]) == status(studio, b["id"]) == "Ready"
+
+    answered = chat(studio, a["id"])
+    assert answered.status_code == 200, answered.text
+    reply_a = answered.json()
+    assert reply_a["text"] == a_text
+    assert reply_a["citations"][0]["page"] == 2
+    assert reply_a["citations"][0]["doc_id"] == a["id"]
+    assert reply_a["cloud"]["collection"] == UPLOADS_COLLECTION
+    before = len(studio.calls)
+    rejected = chat(studio, b["id"], thread_id=reply_a["thread_id"])
+    assert rejected.status_code == 404 and rejected.json()["code"] == "thread_not_found"
+    assert len(studio.calls) == before
+
+    answer = chat(studio, b["id"], "broader recovery")
+    assert answer.status_code == 200, answer.text
+    reply_b = answer.json()
+    assert reply_b["text"] == b_text
+    assert studio.qdrant.searches == [a["id"], b["id"], b["id"]]
+    assert studio.calls[-5:] == ["assess", "rewrite", "assess", "generate", "verify"]
+    citation, = reply_b["citations"]
+    assert citation["source_filename"] == "comet.MD" and citation["doc_id"] == b["id"]
+    assert citation["page"] is None and citation["pdf_sha256"] is None
+    assert citation["heading_path"] == ["Operations", "Findings"]
+    assert chat(studio, b["id"], thread_id=reply_b["thread_id"]).status_code == 200
+    assert studio.calls[-4:] == ["resolve", "assess", "generate", "verify"]
+
+    before = (len(studio.embeddings), len(studio.calls), len(studio.qdrant.searches))
+    assert excerpts(studio, a["id"], "blue comet").json() == {"excerpts": []}
+    assert excerpts(studio, a["id"], "silver moon").json()["excerpts"][0]["page"] == 2
+    hit, = excerpts(studio, b["id"], "blue comet").json()["excerpts"]
+    assert hit["text"] in markdown and b_text in hit["text"]
+    assert hit["page"] is None and hit["heading_path"] == ["Operations", "Findings"]
+    assert (len(studio.embeddings), len(studio.calls), len(studio.qdrant.searches)) == before
+
+    studio.qdrant.foreign = next(p for p in studio.qdrant.points.values() if p.payload["doc_id"] == b["id"])
+    response = chat(studio, a["id"])
+    assert response.status_code == 502 and response.json()["code"] == "invalid_retrieval_response"
+    assert len(studio.calls) == before[1] and b_text not in response.text
+
+
+@pytest.mark.parametrize(("name", "body", "message"), [
+    ("corrupt.pdf", lambda: b"%PDF-1.7\nmalformed", "Could not read"),
+    ("empty.pdf", make_pdf, "No searchable text"),
+    ("corrupt.md", lambda: b"\xff\xff", "UTF-8"),
+    ("empty.md", lambda: b"\n  ---\t \n", "No searchable text"),
+])
+def test_invalid_uploads_are_rejected_before_cloud_setup(studio_uploads, name, body, message):
+    response = upload(studio_uploads, name, body())
+    assert response.status_code == 422 and message in response.json()["detail"]
+    assert not studio_uploads.factory_calls
+
+
+def test_upload_size_limit_prevents_indexing(studio_uploads, monkeypatch):
+    monkeypatch.setattr(cloud_demo, "MAX_BYTES", 12)
+    response = upload(studio_uploads, "big.md", b"# Heading\n\nMore than 12 bytes.")
+    assert response.status_code == 413 and not studio_uploads.factory_calls
+
+
+@pytest.mark.parametrize("studio_uploads", ["Gemini", "Claude"], indirect=True)
+def test_uploads_use_configured_provider_and_fail_closed(studio_uploads):
+    studio = studio_uploads
+    doc_id = upload(studio, "office.md", b"# Office\n\nThe office opens at nine.").json()["id"]
+    result = chat(studio, doc_id)
+    assert result.status_code == 200
+    assert result.json()["cloud"]["text_provider"] == studio.text_provider
+    assert studio.calls == ["assess", "generate", "verify"]
+    assert result.json()["outcome"] == "answer"
+    assert all(prompt.startswith("You answer questions about the selected document.")
+               for prompt in studio.instructions)
+
+    studio.failure["quote"] = True
+    studio.calls.clear()
+    invalid_quote = chat(studio, doc_id).json()
+    assert invalid_quote["outcome"] == "insufficient_evidence" and not invalid_quote["citations"]
+    assert studio.calls == ["assess", "generate", "generate"]
+
+    studio.failure.clear()
+    studio.failure["verify"] = True
+    studio.calls.clear()
+    rejected = chat(studio, doc_id).json()
+    assert rejected["outcome"] == "insufficient_evidence" and not rejected["citations"]
+    assert studio.calls == ["assess", "generate", "verify", "generate", "verify"]
+
+
+def test_indexing_retry_keeps_partial_points_inaccessible_and_reuses_them(studio_uploads, monkeypatch):
+    studio = studio_uploads
+    text = "\n".join(f"# Section {n}\n\nThe indexed finding is {n}.\n" for n in range(18)).encode()
+    studio.qdrant.fail_write = 2
+    entered = Event()
+    release = Event()
+    index = studio.index.index
+
+    def wait_then_index(doc_id, chunks):
+        entered.set()
+        assert release.wait(10)
+        index(doc_id, chunks)
+
+    monkeypatch.setattr(studio.index, "index", wait_then_index)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(upload, studio, "report.md", text)
+        try:
+            assert entered.wait(10)
+            duplicate = upload(studio, "report.md", text).json()
+            doc_id = duplicate["id"]
+            assert duplicate["status"] == status(studio, doc_id) == "Indexing"
+            assert chat(studio, doc_id).status_code == 409
+            assert excerpts(studio, doc_id, "indexed finding").status_code == 409
+            assert studio.client.post(f"/api/documents/{doc_id}/retry", headers=HEADERS).status_code == 409
+        finally:
+            release.set()
+        assert future.result().json()["id"] == doc_id
+    assert status(studio, doc_id) == "Failed" and len(studio.qdrant.points) == 16
+    assert chat(studio, doc_id).status_code == 409
+    assert excerpts(studio, doc_id, "indexed finding").status_code == 409
+    assert upload(studio, "report.md", text).json()["status"] == "Failed"
+    retry = studio.client.post(f"/api/documents/{doc_id}/retry", headers=HEADERS)
+    assert retry.status_code == 202 and retry.json()["status"] == "Indexing"
+    assert status(studio, doc_id) == "Ready"
+    assert len(studio.qdrant.points) == 18
+    first, failed, resumed = studio.qdrant.writes
+    assert failed == resumed and set(first).isdisjoint(resumed)
+    assert [len(batch) for _, batch in studio.embeddings] == [16, 2, 2]
+    assert chat(studio, doc_id).status_code == 200
+
+
+def test_selecting_original_pdf_never_uses_upload_index(studio_uploads):
+    studio = studio_uploads
+    pdf = CORPUS_DIR / cloud_demo.PDF_NAME
+    if not pdf.is_file():
+        pytest.skip("The original Cookr PDF is required for this regression.")
+    response = upload(studio, pdf.name, pdf.read_bytes())
+    assert response.status_code == 201 and response.json()["status"] == "Ready"
+    assert not studio.factory_calls
+    result = chat(studio, response.json()["id"], "Who is Cookr's CEO?")
+    assert result.status_code == 200, result.text
+    assert result.json()["cloud"]["collection"] == cloud_demo.DEV_COLLECTION
+    assert result.json()["citations"][0]["page"] == 3
+    assert studio.pinned_queries == ["Who is Cookr's CEO?"]
+    assert studio.qdrant.info is None and not studio.embeddings
+    assert all(prompt.startswith("You answer questions about the Cookr knowledge-base PDF.")
+               for prompt in studio.instructions)
