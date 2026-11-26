@@ -1,0 +1,468 @@
+"""Bounded, turn-local LangGraph workflow for Cookr answers."""
+
+import re
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from time import monotonic, perf_counter
+from typing import TypedDict
+from uuid import UUID, uuid4
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
+from langsmith import tracing_context
+
+from evals.validate import normalize_whitespace
+from rag.agent import prompts
+from rag.agent.contracts import (
+    EVIDENCE_LIMIT,
+    HISTORY_LIMIT,
+    AssessedDraft,
+    Assessment,
+    ChatResponse,
+    Citation,
+    Draft,
+    Message,
+    Resolution,
+    Rewrite,
+    SupportedFact,
+    Verification,
+)
+from rag.agent.errors import ChatError, deadline_error, invalid_model
+from rag.indexing.providers import PROVIDER_GUARD
+from rag.retrieval.search import RankedChunk
+
+ABSTAIN = "I couldn't find enough information in the Cookr document to answer this question."
+COVERAGE_FAILURE = "All draft claims were supported, but the draft omitted at least one supported assessment fact."
+
+
+@dataclass
+class Turn:
+    model: object
+    retriever: object
+    request_id: UUID
+    thread_id: UUID
+    deadline: float
+    failed_stage: str | None = None
+    timings: dict[str, list[float]] = field(default_factory=dict)
+    calls: list[dict] = field(default_factory=list)
+    resolution: str | None = None
+    evidence_nonce: str = field(default_factory=lambda: uuid4().hex[:12])
+    local_diagnostic: dict | None = field(default=None, repr=False)
+
+    def guard(self):
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise deadline_error()
+        return min(remaining, getattr(self.model, "timeout", remaining))
+
+    def ask(self, stage, instruction, schema, data):
+        self.guard()
+        return self.model.ask(stage, prompts.RULES + instruction, schema, data, self)
+
+    @property
+    def minimum_attempt_seconds(self):
+        return getattr(self.model, "minimum_timeout_seconds", 0)
+
+    @property
+    def partial_answer_reserve(self):
+        if not self.minimum_attempt_seconds:
+            return 0
+        # Reserve one full configured attempt each for generation and verification.
+        return 2 * max(self.model.timeout, self.minimum_attempt_seconds)
+
+    def can_finish_partial(self):
+        remaining = self.deadline - monotonic()
+        return remaining > 0 and remaining >= 2 * self.minimum_attempt_seconds
+
+    @contextmanager
+    def reserve_partial_answer_time(self):
+        deadline = self.deadline
+        self.deadline -= self.partial_answer_reserve
+        try:
+            yield
+        finally:
+            self.deadline = deadline
+
+
+class State(TypedDict, total=False):
+    question: str
+    history: list[Message]
+    query: str
+    rewritten: bool
+    repair: bool
+    combined_answer: bool
+    skip_partial_rewrite: bool
+    evidence: dict[str, RankedChunk]
+    assessment: Assessment
+    clarification: str
+    draft: Draft
+    valid: bool
+    validation_error: str
+    uncovered_parts: list[SupportedFact]
+    previous: tuple[Assessment, dict[str, RankedChunk]] | None
+    skip_reassessment: bool
+    result: ChatResponse
+
+
+def question_text(value):
+    value = value.strip()
+    if value.count("?") != 1 or not value.endswith("?") or not 5 <= len(value) <= 300:
+        raise invalid_model()
+    return value
+
+
+def resolve(state, turn):
+    if not state["history"]:
+        turn.resolution = "verbatim"
+        return {"query": state["question"]}
+    decision = turn.ask("resolve", prompts.RESOLVE, Resolution, {
+        "question": state["question"],
+        "history": [item.model_dump() for item in state["history"]],
+    })
+    turn.resolution = decision.action
+    if decision.action == "clarification":
+        return {"clarification": question_text(decision.text)}
+    query = state["question"]
+    if decision.action == "resolved":
+        query = decision.text.strip()
+        if not query:
+            raise invalid_model("resolve", "empty resolved question")
+    return {"query": query}
+
+
+def retrieve(state, turn):
+    previous = state.get("previous")
+    if previous and previous[0].outcome == "partial_answer" and turn.partial_answer_reserve:
+        try:
+            with turn.reserve_partial_answer_time():
+                if turn.deadline - monotonic() < turn.minimum_attempt_seconds:
+                    raise deadline_error()
+                hits = turn.retriever.hybrid(state["query"], fusion="dbsf")[:EVIDENCE_LIMIT]
+        except ChatError as exc:
+            if exc.code != "deadline_exceeded" or not turn.can_finish_partial():
+                raise
+            return {"evidence": previous[1], "skip_reassessment": True}
+    else:
+        hits = turn.retriever.hybrid(state["query"], fusion="dbsf")[:EVIDENCE_LIMIT]
+    if previous and previous[0].outcome == "partial_answer":
+        assessment, earlier = previous
+        supported_ids = dict.fromkeys(
+            evidence_id
+            for fact in assessment.supported_facts
+            for evidence_id in fact.evidence_ids
+        )
+        # Preserve evidence already judged useful before filling remaining slots.
+        hits = [earlier[key] for key in supported_ids] + hits + list(earlier.values())
+    unique = {}
+    for hit in hits:
+        unique.setdefault(hit.chunk_id, hit)
+    attempt = int(state.get("rewritten", False)) + 1
+    return {"evidence": {
+        f"E{index}-{attempt}-{turn.evidence_nonce}": hit
+        for index, hit in enumerate(list(unique.values())[:EVIDENCE_LIMIT], 1)
+    }}
+
+
+def source_data(state):
+    return {
+        "question": state["question"], "retrieval_query": state["query"],
+        "evidence": [
+            {"id": key, "heading_path": hit.heading_path, "source_text": hit.source_text}
+            for key, hit in state["evidence"].items()
+        ],
+    }
+
+
+def check_assessment(grade, evidence, *, stage):
+    if grade.outcome == "clarification":
+        if grade.supported_facts or grade.requested_details:
+            raise invalid_model(stage, "clarification included facts or requested details")
+        return {"assessment": grade, "clarification": question_text(grade.clarification)}
+    expected = (
+        ("partial_answer" if grade.missing_details else "answer")
+        if grade.supported_facts else "insufficient_evidence"
+    )
+    if any(set(fact.evidence_ids).difference(evidence) for fact in grade.supported_facts):
+        raise invalid_model(stage, "supported fact lacks a current evidence ID")
+    return {"assessment": grade.model_copy(update={"outcome": expected})}
+
+
+def assess_evidence(state, turn):
+    if state["evidence"]:
+        grade = turn.ask("assess", prompts.ASSESS, Assessment, source_data(state))
+    else:
+        grade = Assessment(outcome="insufficient_evidence", supported_facts=[], requested_details=[], clarification="")
+    return check_assessment(grade, state["evidence"], stage="assess")
+
+
+def recoverable_optional_failure(exc, turn):
+    return (
+        exc.retryable and exc.code in {"provider_failure", "provider_timeout"} and exc.status in {503, 504}
+    ) or (exc.code == "deadline_exceeded" and bool(turn.partial_answer_reserve))
+
+
+def assess(state, turn):
+    evidence = state["evidence"]
+    diagnostic = turn.local_diagnostic
+    if diagnostic is not None:
+        diagnostic["assessment_pages"] = sorted({hit.page for hit in evidence.values()})
+        diagnostic["supported_parts"] = []
+        diagnostic["missing_parts"] = []
+    previous = state.get("previous")
+    earlier_partial = previous if state.get("rewritten") and previous and previous[0].outcome == "partial_answer" else None
+    call_index = len(turn.calls)
+    fallback_reason = None
+    try:
+        if earlier_partial:
+            with turn.reserve_partial_answer_time():
+                assessment = assess_evidence(state, turn)
+        else:
+            assessment = assess_evidence(state, turn)
+    except ChatError as exc:
+        recoverable = exc.code == "invalid_model_response" or recoverable_optional_failure(exc, turn)
+        if earlier_partial is None or not recoverable or not turn.can_finish_partial():
+            raise
+        fallback_reason = exc.code
+    else:
+        if earlier_partial and assessment["assessment"].outcome == "insufficient_evidence":
+            fallback_reason = "insufficient_evidence"
+    if fallback_reason and earlier_partial:
+        grade, evidence = earlier_partial
+        assessment = {"assessment": grade, "evidence": evidence}
+        if len(turn.calls) > call_index:
+            turn.calls[-1]["assessment_fallback_reason"] = fallback_reason
+    if diagnostic is not None:
+        grade = assessment["assessment"]
+        diagnostic["supported_parts"] = [
+            {"text": fact.statement, "evidence": [(key, evidence[key].page) for key in fact.evidence_ids]}
+            for fact in grade.supported_facts
+        ]
+        diagnostic["missing_parts"] = grade.missing_details
+    return assessment
+
+
+def rewrite(state, turn):
+    partial = state["assessment"].outcome == "partial_answer"
+    if partial and turn.deadline - monotonic() < turn.partial_answer_reserve + 2 * turn.minimum_attempt_seconds:
+        return {"rewritten": True, "previous": None}
+    data = {
+        "question": state["question"], "original_query": state["query"],
+        "supported_facts": [fact.model_dump() for fact in state["assessment"].supported_facts],
+        "missing_details": state["assessment"].missing_details,
+    }
+    try:
+        if partial:
+            with turn.reserve_partial_answer_time():
+                proposed = turn.ask("rewrite", prompts.REWRITE, Rewrite, data).query.strip()
+        else:
+            proposed = turn.ask("rewrite", prompts.REWRITE, Rewrite, data).query.strip()
+    except ChatError as exc:
+        if not partial or not recoverable_optional_failure(exc, turn) or not turn.can_finish_partial():
+            raise
+        return {"rewritten": True, "previous": None}
+    previous = state["assessment"], state["evidence"]
+    canonical = lambda text: re.findall(r"\w+", text.casefold())
+    if proposed and canonical(proposed) and canonical(proposed) != canonical(state["query"]):
+        return {"rewritten": True, "query": proposed, "previous": previous}
+    return {"rewritten": True, "previous": None}
+
+
+def generate(state, turn):
+    data = source_data(state)
+    data["supported_facts"] = [fact.model_dump() for fact in state["assessment"].supported_facts]
+    data["missing_details"] = state["assessment"].missing_details
+    failure = state.get("validation_error")
+    instruction = prompts.GENERATE
+    if failure:
+        data["prior_validation_failure"] = failure
+    if failure == COVERAGE_FAILURE:
+        data["prior_draft"] = state["draft"].model_dump()
+        data["uncovered_parts"] = [part.model_dump() for part in state["uncovered_parts"]]
+        instruction += prompts.REPAIR_COVERAGE
+    return {
+        "draft": turn.ask("generate", instruction, Draft, data),
+        "repair": bool(failure),
+    }
+
+
+def assess_generate(state, turn):
+    combined = turn.ask("assess_generate", prompts.ASSESS_GENERATE, AssessedDraft, source_data(state))
+    result = check_assessment(combined.assessment, state["evidence"], stage="assess_generate")
+    factual = result["assessment"].outcome in {"answer", "partial_answer"}
+    if factual != (combined.draft is not None):
+        raise invalid_model("assess_generate", "assessment and draft disagree")
+    return {**result, "draft": combined.draft, "repair": False} if factual else result
+
+
+def validate(state, turn):
+    claims = state["draft"].claims
+    evidence = state["evidence"]
+    draft_diagnostic = None
+    if turn.local_diagnostic is not None:
+        draft_diagnostic = {
+            "label": "Repair" if state["repair"] else "Original",
+            "claims": [
+                {"text": claim.text, "pages": sorted({
+                    evidence[source.evidence_id].page for source in claim.sources if source.evidence_id in evidence
+                })}
+                for claim in claims
+            ],
+        }
+        turn.local_diagnostic.setdefault("drafts", []).append(draft_diagnostic)
+    for claim in claims:
+        for support in claim.sources:
+            hit = evidence.get(support.evidence_id)
+            quote = normalize_whitespace(support.quote)
+            if hit is None or not quote or quote not in normalize_whitespace(hit.source_text):
+                return {"valid": False, "validation_error": "An evidence ID or exact quote was invalid."}
+    supported_facts = state["assessment"].supported_facts
+    data = {
+        "question": state["question"], "resolved_question": state["query"],
+        "supported_parts": [fact.statement for fact in supported_facts],
+        "missing_parts": state["assessment"].missing_details,
+        "claims": [claim.model_dump() for claim in claims],
+        "expected_lengths": {"supported": len(claims), "covered": len(supported_facts)},
+    }
+    instruction = prompts.VERIFY
+    for shape_retry in (False, True):
+        call_index = len(turn.calls)
+        try:
+            verdict = turn.ask("verify", instruction, Verification, data)
+        finally:
+            if shape_retry and len(turn.calls) > call_index:
+                turn.calls[-1]["verification_shape_retry"] = True
+        mismatches = [
+            {"field": field, "expected": expected, "actual": len(getattr(verdict, field))}
+            for field, expected in data["expected_lengths"].items() if len(getattr(verdict, field)) != expected
+        ]
+        if not mismatches:
+            break
+        first = mismatches[0]
+        if len(turn.calls) > call_index:
+            turn.calls[-1].update(verification_length_field=first["field"],
+                                  verification_expected_length=first["expected"],
+                                  verification_actual_length=first["actual"])
+        if shape_retry:
+            reason = ("claim verdict count differs from draft" if first["field"] == "supported"
+                      else "coverage verdict count differs from supported parts")
+            raise invalid_model("verify", reason)
+        data = {**data, "prior_length_mismatches": mismatches}
+        instruction += prompts.VERIFY_SHAPE_RETRY
+    if draft_diagnostic is not None:
+        draft_diagnostic["covered"] = verdict.covered.copy()
+    uncovered_parts = [fact for fact, covered in zip(supported_facts, verdict.covered, strict=True) if not covered]
+    if len(turn.calls) > call_index:
+        turn.calls[-1].update(
+            unsupported_claim_count=verdict.supported.count(False),
+            covers_supported_parts=not uncovered_parts,
+            uncovered_part_count=len(uncovered_parts),
+            missing_parts_are_requests=verdict.missing_parts_are_requests,
+        )
+    claims_supported = all(verdict.supported)
+    if claims_supported and verdict.missing_parts_are_requests:
+        if not uncovered_parts:
+            return {"valid": True, "validation_error": ""}
+        return {"valid": False, "validation_error": COVERAGE_FAILURE, "uncovered_parts": uncovered_parts}
+    return {
+        "valid": False,
+        "validation_error": "A claim lacked support or the draft omitted a supported part.",
+    }
+
+
+def finish(state, turn):
+    citations = []
+    if state.get("clarification"):
+        outcome, text = "clarification", state["clarification"]
+    elif not state.get("valid"):
+        outcome, text = "insufficient_evidence", ABSTAIN
+    else:
+        outcome = state["assessment"].outcome
+        claims = state["draft"].claims
+        text = "\n".join(claim.text.strip() for claim in claims)
+        if outcome == "partial_answer":
+            missing = state["assessment"].missing_details
+            text += "\n\nThe document does not establish " + "; ".join(missing).rstrip(".") + "."
+            text += " Confirm these details with Cookr."
+        keys = dict.fromkeys(source.evidence_id for claim in claims for source in claim.sources)
+        for key in keys:
+            hit = state["evidence"][key]
+            citations.append(Citation(
+                doc_id=hit.doc_id, source_filename=hit.source_filename, pdf_sha256=hit.pdf_sha256,
+                page=hit.page, heading_path=hit.heading_path, chunk_id=hit.chunk_id,
+            ))
+    return {"result": ChatResponse(
+        request_id=turn.request_id, thread_id=turn.thread_id, outcome=outcome, text=text, citations=citations,
+    )}
+
+
+def after_assess(state):
+    outcome = state["assessment"].outcome
+    if outcome == "clarification":
+        return "finish"
+    if outcome == "partial_answer" and state.get("skip_partial_rewrite"):
+        return "generate"
+    if outcome in ("partial_answer", "insufficient_evidence") and not state.get("rewritten"):
+        return "rewrite"
+    return "generate" if outcome in ("answer", "partial_answer") else "finish"
+
+
+def after_rewrite(state):
+    if state.get("previous"):
+        return "retrieve"
+    return "generate" if state["assessment"].outcome == "partial_answer" else "finish"
+
+
+def after_retrieve(state):
+    if state["combined_answer"]:
+        return "assess_generate" if state["evidence"] else "finish"
+    if state.get("skip_reassessment"):
+        return "generate"
+    return "assess"
+
+
+def measured(node):
+    def invoke(state: State, runtime: Runtime[Turn]):
+        turn = runtime.context
+        turn.guard()
+        began = perf_counter()
+        token = PROVIDER_GUARD.set(turn.guard)
+        try:
+            result = node(state, turn)
+            turn.guard()
+            return result
+        except Exception:
+            turn.failed_stage = node.__name__
+            raise
+        finally:
+            PROVIDER_GUARD.reset(token)
+            turn.timings.setdefault(node.__name__, []).append(round((perf_counter() - began) * 1000, 2))
+    return invoke
+
+
+def build_graph():
+    graph = StateGraph(State, context_schema=Turn)
+    for node in (resolve, retrieve, assess, rewrite, generate, assess_generate, validate, finish):
+        graph.add_node(node.__name__, measured(node))
+    graph.add_edge(START, "resolve")
+    graph.add_conditional_edges("resolve", lambda s: "finish" if s.get("clarification") else "retrieve", ["finish", "retrieve"])
+    graph.add_conditional_edges("retrieve", after_retrieve, ["assess", "assess_generate", "finish", "generate"])
+    graph.add_conditional_edges("assess_generate", lambda s: "validate" if s.get("draft") else "finish",
+                                ["validate", "finish"])
+    graph.add_conditional_edges("assess", after_assess, ["rewrite", "generate", "finish"])
+    graph.add_conditional_edges("rewrite", after_rewrite, ["retrieve", "generate", "finish"])
+    graph.add_edge("generate", "validate")
+    graph.add_conditional_edges("validate", lambda s: "finish" if s["valid"] or s["repair"] else "generate", ["finish", "generate"])
+    graph.add_edge("finish", END)
+    return graph.compile()
+
+
+GRAPH = build_graph()
+
+
+def answer(question, history, turn, recursion_limit, *, combined_answer=False, skip_partial_rewrite=False):
+    with tracing_context(enabled=False):
+        return GRAPH.invoke(
+            {"question": question, "history": history[-HISTORY_LIMIT:], "combined_answer": combined_answer,
+             "skip_partial_rewrite": skip_partial_rewrite},
+            config={"recursion_limit": recursion_limit}, context=turn,
+        )["result"]

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#103e37">
+<title>Cookr · Document Studio</title>
+<link rel="stylesheet" href="/assets/studio.css">
+<script defer src="/assets/studio.js"></script>
+</head>
+<body>
+<div class="frame">
+  <aside class="sidebar">
+    <header class="brand"><span class="mark" aria-hidden="true">✳</span><span>Cookr<small>DOCUMENT STUDIO</small></span></header>
+    <div class="workspace">
+      <h2>Source document</h2>
+      <button id="upload" class="upload" type="button"><span aria-hidden="true">↑</span> Upload PDF</button>
+      <p class="limit">PDF · Up to 12 MB</p>
+      <input id="file" type="file" accept="application/pdf,.pdf" hidden>
+      <div id="document" class="document" hidden>
+        <span class="file-icon" aria-hidden="true">PDF</span>
+        <div><strong id="filename"></strong><small id="pages"></small></div>
+      </div>
+      <button id="new-chat" class="new-chat" type="button" disabled><span aria-hidden="true">+</span> New conversation</button>
+    </div>
+    <footer><span class="live-dot"></span> Local workspace</footer>
+  </aside>
+  <main>
+    <header class="top"><span>Document chat</span><span id="top-status" class="top-status">No document loaded</span></header>
+    <section id="transcript" class="transcript" aria-label="Conversation" aria-live="polite">
+      <div id="welcome" class="welcome">
+        <div class="folio" aria-hidden="true"><span class="folio-sheet"></span><span class="folio-star">✳</span></div>
+        <h1>Ask your document.</h1>
+        <p>Upload a PDF and ask a question. Cookr searches the document and cites the pages it uses.</p>
+        <button id="drop" class="drop" type="button"><span aria-hidden="true">↑</span><strong>Drop a PDF here</strong><small>or click to browse</small></button>
+        <div id="starters" class="starters" hidden>
+          <button type="button">What is this document about?</button>
+        </div>
+      </div>
+    </section>
+    <div class="bottom">
+      <p id="notice" class="notice" role="status" hidden></p>
+      <form id="composer" class="composer">
+        <label for="question" class="sr-only">Your question</label>
+        <textarea id="question" placeholder="Upload a PDF to start…" maxlength="2000" rows="1" disabled></textarea>
+        <button id="send" type="submit" title="Send question" aria-label="Send question" disabled>↑</button>
+      </form>
+      <p class="composer-hint">Enter to send <span>·</span> Relevant excerpts are sent to Gemini</p>
+    </div>
+  </main>
+</div>
+</body>
+</html>

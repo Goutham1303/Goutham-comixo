@@ -1,0 +1,194 @@
+"""Run the development provider smoke checks explicitly, outside pytest collection."""
+
+import logging
+import math
+import warnings
+from pathlib import Path
+from urllib.parse import quote
+
+import httpx
+from dotenv import dotenv_values
+
+
+ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+PASSAGE = "In the fictional town of Alder Bay, the library opens at 9 a.m."
+DIMENSIONS = 768
+
+
+class CheckFailed(Exception):
+    """A diagnostic written by the runner and safe to display."""
+
+
+def gemini_request(http, key, model, method, payload):
+    model_id = quote(model.removeprefix("models/"), safe="")
+    response = http.post(
+        f"{GEMINI_MODELS_URL}/{model_id}:{method}",
+        headers={"x-goog-api-key": key},
+        json=payload,
+    )
+    return response.raise_for_status().json()
+
+
+def gemini_text(http, key, model, prompt):
+    result = gemini_request(
+        http, key, model, "generateContent",
+        {"contents": [{"parts": [{"text": prompt}]}]},
+    )
+    parts = result["candidates"][0]["content"]["parts"]
+    return "".join(part.get("text", "") for part in parts if not part.get("thought")).strip()
+
+
+def check_generation(http, key, model):
+    prompt = f"{PASSAGE}\nWrite one short sentence that states the library's opening time."
+    if not gemini_text(http, key, model, prompt):
+        raise CheckFailed("expected a nonempty text response")
+
+
+def check_grading(http, key, model):
+    prompt = (
+        f"Evidence: {PASSAGE}\nClaim: The library opens at 9 a.m.\n"
+        "Does the evidence support the claim? Reply with one word: SUPPORTED or UNSUPPORTED."
+    )
+    if gemini_text(http, key, model, prompt).rstrip(".").upper() != "SUPPORTED":
+        raise CheckFailed("expected a SUPPORTED verdict")
+
+
+def check_embedding(http, key, model, dimensions):
+    if dimensions != str(DIMENSIONS):
+        raise CheckFailed("EMBEDDING_DIMENSIONS must be 768")
+    result = gemini_request(
+        http, key, model, "embedContent",
+        {
+            "content": {"parts": [{"text": PASSAGE}]},
+            "taskType": "RETRIEVAL_DOCUMENT",
+            "outputDimensionality": DIMENSIONS,
+        },
+    )
+    values = result["embedding"]["values"]
+    if not isinstance(values, list) or len(values) != DIMENSIONS or not all(
+        type(value) in (int, float) and math.isfinite(value) for value in values
+    ):
+        raise CheckFailed("expected 768 finite numeric embedding values")
+
+
+def check_qdrant(http, url, key):
+    response = http.get(f"{url.rstrip('/')}/collections", headers={"api-key": key})
+    result = response.raise_for_status().json()
+    if result["status"] != "ok" or not isinstance(result["result"]["collections"], list):
+        raise CheckFailed("expected a successful collections response")
+
+
+def check_voyage(http, key, model):
+    response = http.post(
+        "https://api.voyageai.com/v1/rerank",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": model,
+            "query": "What time does the Alder Bay library open?",
+            "documents": ["The fictional town council repainted the benches.", PASSAGE],
+            "top_k": 1,
+        },
+    )
+    rankings = response.raise_for_status().json()["data"]
+    if len(rankings) != 1 or rankings[0]["index"] != 1:
+        raise CheckFailed("expected the relevant passage to rank first")
+    score = rankings[0]["relevance_score"]
+    if type(score) not in (int, float) or not math.isfinite(score):
+        raise CheckFailed("expected a finite reranking score")
+
+
+def check_neon(timeout, dsn):
+    import psycopg
+
+    try:
+        with psycopg.connect(dsn, connect_timeout=timeout, autocommit=True) as connection:
+            with connection.execute("SELECT 1") as cursor:
+                if cursor.fetchone() != (1,):
+                    raise CheckFailed("SELECT 1 did not return 1")
+    except psycopg.Error:
+        raise CheckFailed("database connection or SELECT 1 failed") from None
+
+
+def check_langfuse(http, url, public_key, secret_key):
+    response = http.get(f"{url.rstrip('/')}/api/public/projects", auth=(public_key, secret_key))
+    projects = response.raise_for_status().json()["data"]
+    if not isinstance(projects, list) or not projects:
+        raise CheckFailed("expected an authenticated project response")
+
+
+def run_check(name, check, client, env, keys):
+    missing = [key for key in keys if not env.get(key)]
+    if missing:
+        print(f"FAIL {name} - missing {', '.join(missing)}")
+        return False
+
+    # Only display local diagnostics or a numeric HTTP status. SDK and server
+    # errors can include credentials, DSNs, headers and request or response bodies.
+    try:
+        check(client, *(env[key] for key in keys))
+    except CheckFailed as error:
+        reason = str(error)
+    except httpx.HTTPStatusError as error:
+        reason = f"HTTP {error.response.status_code}"
+    except httpx.TimeoutException:
+        reason = "request timed out"
+    except httpx.TransportError:
+        reason = "could not complete the connection"
+    except ImportError:
+        reason = "required Python dependency is unavailable"
+    except (KeyError, IndexError, TypeError, ValueError):
+        reason = "invalid configuration or unexpected response"
+    except Exception:
+        reason = "provider call failed"
+    else:
+        print(f"PASS {name}")
+        return True
+
+    print(f"FAIL {name} - {reason}")
+    return False
+
+
+def main():
+    # Dependency logs and warnings can carry raw URLs and exception messages.
+    logging.disable(logging.CRITICAL)
+    warnings.simplefilter("ignore")
+    try:
+        with ENV_FILE.open(encoding="utf-8-sig") as env_stream:
+            env = dotenv_values(stream=env_stream, interpolate=False)
+    except (OSError, UnicodeError):
+        print("FAIL configuration - could not read the project .env")
+        env = {}
+
+    if env.get("APP_ENV", "dev") != "dev":
+        print("FAIL configuration - APP_ENV must be dev")
+        return 1
+
+    try:
+        timeout = int(env.get("REQUEST_TIMEOUT_SECONDS") or "30")
+        if timeout < 1:
+            raise ValueError
+    except ValueError:
+        print("FAIL configuration - REQUEST_TIMEOUT_SECONDS must be a positive integer")
+        return 1
+
+    with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as http:
+        checks = [
+            ("Gemini generation", check_generation, http, ("GEMINI_API_KEY", "GEMINI_GENERATION_MODEL")),
+            ("Gemini grading", check_grading, http, ("GEMINI_API_KEY", "GEMINI_GRADING_MODEL")),
+            ("Gemini embeddings (768 dimensions)", check_embedding, http,
+             ("GEMINI_API_KEY", "GEMINI_EMBEDDING_MODEL", "EMBEDDING_DIMENSIONS")),
+            ("Qdrant connectivity", check_qdrant, http, ("QDRANT_URL", "QDRANT_API_KEY")),
+            ("Voyage reranking", check_voyage, http, ("VOYAGE_API_KEY", "VOYAGE_RERANK_MODEL")),
+            ("Neon pooled SELECT 1", check_neon, timeout, ("DATABASE_URL",)),
+            ("Neon direct SELECT 1", check_neon, timeout, ("DATABASE_DIRECT_URL",)),
+            ("Langfuse authentication", check_langfuse, http,
+             ("LANGFUSE_BASE_URL", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")),
+        ]
+        results = [run_check(name, check, client, env, keys) for name, check, client, keys in checks]
+
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

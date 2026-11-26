@@ -1,0 +1,496 @@
+"""Local Studio entry point for the cloud-backed Cookr meeting demo."""
+
+import hashlib
+import logging
+import os
+import re
+from contextlib import ExitStack, asynccontextmanager
+from functools import cache
+from itertools import zip_longest
+from pathlib import Path
+from threading import Lock
+from time import perf_counter
+from uuid import UUID, uuid4
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from psycopg.conninfo import conninfo_to_dict
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from cookr_studio.search import DocumentSearch, tokens
+from evals.validate import MANIFEST_PATH
+from rag.agent.contracts import ChatRequest
+from rag.agent.errors import ChatError
+from rag.agent.gemini import Gemini
+from rag.agent.anthropic_chat import AnthropicChat
+from rag.agent.service import live_service, trace_id_for
+from rag.agent.settings import GEMINI_MODEL_ID
+from rag.indexing.inputs import (
+    INPUT_ROOT,
+    IndexContract,
+    IndexingError,
+    load_index_input,
+)
+from rag.storage.chat import PostgresThreads
+
+STATIC = Path(__file__).resolve().with_name("static")
+PDF_NAME = "Cookr_Detailed_Website_Knowledge_Base.pdf"
+PDF_SHA256 = "36c2ca8a233403724b43a98395a144f417e32c98b8e60ec6dd975845390cf64b"
+PDF_PAGES = 27
+MAX_BYTES = 12 * 1024 * 1024
+DEV_COLLECTION = (
+    "dev_docs_v_6854073d83d875f82346606d2a4566b20ec4702ad84ac3c019b0982723869995"
+)
+LOG = logging.getLogger(__name__)
+MODEL_STAGES = {"resolve", "assess", "rewrite", "generate", "assess_generate", "validate", "verify"}
+DELIVERY_ROLE = "delivery-role"
+DELIVERY_ALIASES = re.compile(r"\b(?:drivers?|riders?|delivery[\s-]+partners?)(?:['’]s)?\b", re.IGNORECASE)
+COVERAGE_ALIASES = re.compile(r"\bcovers?\b", re.IGNORECASE)
+COFOUNDER_ALIASES = re.compile(r"\bco[\s-]?founders?\b", re.IGNORECASE)
+QUESTION_CONJUNCTION = re.compile(
+    r"\band\s+(?=(?:who|what|when|where|why|how|which|can|could|does|do|did|is|are|will|would|should)\b)",
+    re.IGNORECASE,
+)
+EXCERPT_STOP_WORDS = frozenset({
+    "a", "about", "all", "an", "and", "are", "as", "at", "be", "by", "can", "could",
+    "cookr", "cite", "did", "do", "document", "does", "for", "from", "get", "had", "has", "have",
+    "how", "i", "if", "in", "is", "it", "its", "me", "my", "of", "on", "or", "page", "pdf",
+    "please", "provide", "provides", "say", "section", "should", "tell", "that", "the", "this", "to", "use", "was",
+    "were", "what", "when", "where", "which", "who", "will", "with", "would", "you", "your",
+})
+
+
+def excerpt_tokens(text):
+    text = COVERAGE_ALIASES.sub("coverage", DELIVERY_ALIASES.sub(DELIVERY_ROLE, text))
+    text = COFOUNDER_ALIASES.sub("cofounder", text)
+    return [
+        word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")) else word
+        for word in tokens(text) if word not in EXCERPT_STOP_WORDS
+    ]
+
+
+@cache
+def pinned_excerpt_search():
+    plan = load_index_input(INPUT_ROOT, MANIFEST_PATH, IndexContract())
+    corpus = plan.corpus
+    if (plan.collection, corpus["filename"], corpus["sha256"], corpus["page_count"]) != (
+        DEV_COLLECTION, PDF_NAME, PDF_SHA256, PDF_PAGES
+    ):
+        raise IndexingError("Local chunks do not match the pinned Studio PDF and collection.")
+    return DocumentSearch(plan.chunks, tokenize=excerpt_tokens)
+
+
+def search_excerpts(question):
+    rankings = []
+    prior_topics = set()
+    for clause in QUESTION_CONJUNCTION.split(question):
+        words = set(excerpt_tokens(clause))
+        if not words:
+            continue
+        topics = words - {DELIVERY_ROLE}
+        # A repeated subject supplies context when a new clause adds its own topic.
+        qualifying = (topics - prior_topics) or topics or words
+        prior_topics.update(topics)
+        rankings.append(pinned_excerpt_search().hybrid(
+            clause, minimum_matches=min(2, len(qualifying)), qualifying_terms=qualifying,
+            term_weights={DELIVERY_ROLE: 0.25},
+        ))
+    unique = {}
+    for group in zip_longest(*rankings):
+        for hit in group:
+            if hit is not None:
+                unique.setdefault(hit.chunk_id, hit)
+    return list(unique.values())[:3]
+
+
+def require_studio(request: Request) -> None:
+    origin = request.headers.get("origin")
+    expected = f"http://{request.headers.get('host', '')}"
+    if request.headers.get("x-cookr-studio") != "1" or origin != expected:
+        raise HTTPException(403, "Open the Studio directly from its local address.")
+
+
+def create_app(service_factory=live_service) -> FastAPI:
+    combined_answer = os.getenv("COOKR_STUDIO_COMBINED_ANSWER") == "1"
+    skip_partial_rewrite = os.getenv("COOKR_STUDIO_SKIP_PARTIAL_REWRITE") == "1"
+    warm_neon = os.getenv("COOKR_STUDIO_WARM_NEON") == "1"
+    secondary_model = os.getenv("COOKR_STUDIO_SECONDARY_MODEL", "").strip()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        with ExitStack() as stack:
+            app.state.resources = stack
+            app.state.service = None
+            app.state.setup_lock = Lock()
+            app.state.documents = set()
+            if warm_neon:
+                started = perf_counter()
+                try:
+                    await run_in_threadpool(cloud_service, warm=True)
+                except Exception:  # noqa: BLE001 - startup exceptions can contain connection details
+                    raise RuntimeError("Cookr Studio warm startup failed. Check the development service settings.") from None
+                finally:
+                    print(f"[Cookr timing] studio_startup={(perf_counter() - started) * 1000:.0f}ms", flush=True)
+            yield
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+    app.mount("/assets", StaticFiles(directory=STATIC), name="assets")
+
+    def cloud_service(*, warm=False):
+        with app.state.setup_lock:
+            if app.state.service is None:
+                with ExitStack() as setup:
+                    if secondary_model and not GEMINI_MODEL_ID.fullmatch(secondary_model):
+                        raise HTTPException(503, "Set COOKR_STUDIO_SECONDARY_MODEL to a Gemini model ID.")
+                    options = {"secondary_model": secondary_model} if secondary_model else {}
+                    service = setup.enter_context(service_factory(persistent=True, **options))
+                    if not isinstance(service.model, (Gemini, AnthropicChat)):
+                        raise HTTPException(
+                            503,
+                            "Set CHAT_PROVIDER to gemini or anthropic and restart Studio.",
+                        )
+                    if not isinstance(service.threads, PostgresThreads):
+                        raise HTTPException(503, "The demo requires the persistent Postgres chat store.")
+                    hosts = conninfo_to_dict(service.threads.pool.conninfo).get("host", "").split(",")
+                    if not all(host.lower().rstrip(".").endswith(".neon.tech") for host in hosts):
+                        raise HTTPException(503, "Configure the development Neon database in the repository .env.")
+                    if service.collection != DEV_COLLECTION:
+                        raise HTTPException(503, "The active Qdrant index differs from the meeting demo index.")
+                    if service.tracer is None:
+                        raise HTTPException(503, "Enable the development Langfuse configuration before the demo.")
+                    if warm:
+                        service.threads.warm_connection()
+                    app.state.resources.enter_context(setup.pop_all())
+                    app.state.service = service
+            return app.state.service
+
+    @app.get("/", response_class=HTMLResponse)
+    def home():
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        return (
+            html.replace("/assets/studio.js", "/cloud-studio.js")
+            .replace("</head>", '<link rel="stylesheet" href="/cloud-studio.css">\n</head>')
+            .replace("Local workspace", "Cloud-backed demo")
+            .replace(
+                "Upload a PDF and ask a question. Cookr searches the document and cites the pages it uses.",
+                "Upload the indexed Cookr PDF. Ask a question and open a cited page to check the answer.",
+            )
+            .replace("Drop a PDF here", "Drop the Cookr PDF here")
+            .replace("What is this document about?", "Who is the CEO of Cookr?")
+            .replace(
+                "Relevant excerpts are sent to Gemini",
+                "Qdrant retrieval · Neon history · Langfuse tracing",
+            )
+        )
+
+    @app.get("/cloud-studio.js")
+    def cloud_script():
+        source = (STATIC / "studio.js").read_text(encoding="utf-8")
+        hook = '    addMessage("assistant", answer.text, answer.citations);'
+        if source.count(hook) != 1:
+            raise HTTPException(500, "Use the original Cookr Studio static assets with this demo.")
+        source = source.replace(hook, """
+    const message = addMessage("assistant", answer.text, answer.citations);
+    if (answer.cloud) renderCloudActivity(message, answer.cloud);
+    transcript.scrollTop = transcript.scrollHeight;
+""")
+        source = source.replace('  link.textContent = "PDF page " + citation.page;', """
+  const headings = (citation.heading_path ?? []).map((heading) => heading.trim()).filter(Boolean);
+  const pageLabel = "PDF page " + citation.page;
+  link.textContent = headings.length ? pageLabel + " · " + headings.join(" › ") : pageLabel;
+""")
+        return Response(source + ANALYTICS_JS, media_type="text/javascript",
+                        headers={"Cache-Control": "no-cache"})
+
+    @app.get("/cloud-studio.css")
+    def cloud_styles():
+        return Response(ANALYTICS_CSS, media_type="text/css", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon():
+        return Response(status_code=204)
+
+    @app.post("/api/documents", status_code=201)
+    async def select_document(request: Request):
+        require_studio(request)
+        digest = hashlib.sha256()
+        size = 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > MAX_BYTES:
+                raise HTTPException(413, "Choose a PDF up to 12 MB.")
+            digest.update(chunk)
+        if digest.hexdigest() != PDF_SHA256:
+            raise HTTPException(422, f"Choose the original indexed {PDF_NAME}.")
+        document_id = uuid4()
+        app.state.documents.add(document_id)
+        return {"id": document_id, "filename": PDF_NAME, "pages": PDF_PAGES, "skipped": 0}
+
+    @app.post("/api/documents/{document_id}/chat")
+    def chat(
+        document_id: UUID,
+        payload: ChatRequest,
+        request: Request,
+        idempotency_key: UUID = Header(alias="Idempotency-Key"),
+    ):
+        require_studio(request)
+        if document_id not in app.state.documents:
+            raise HTTPException(404, "Upload the indexed Cookr PDF again to start a session.")
+        telemetry = {}
+        started = perf_counter()
+        try:
+            service = cloud_service()
+            started = perf_counter()
+            result = service.run(
+                f"cookr-studio:{document_id}", payload, idempotency_key, telemetry=telemetry,
+                combined_answer=combined_answer, skip_partial_rewrite=skip_partial_rewrite,
+            )
+        except ChatError as exc:
+            return JSONResponse(
+                cloud_error(exc, idempotency_key, telemetry, perf_counter() - started),
+                status_code=exc.status,
+                headers={"Cache-Control": "no-store"},
+            )
+        except IndexingError:
+            raise HTTPException(503, "Check the development settings and the local index artifacts.") from None
+        except HTTPException:
+            raise
+        except Exception as exc:
+            LOG.error("Cloud demo request failed (%s)", type(exc).__name__)
+            raise HTTPException(503, "Cookr cloud chat is unavailable.") from None
+        body = result.model_dump(mode="json")
+        body["cloud"] = cloud_activity(service, result, telemetry, perf_counter() - started)
+        return body
+
+    @app.post("/api/documents/{document_id}/excerpts")
+    def excerpts(document_id: UUID, payload: ChatRequest, request: Request):
+        require_studio(request)
+        if document_id not in app.state.documents:
+            raise HTTPException(404, "Upload the indexed Cookr PDF again to start a session.")
+        try:
+            hits = search_excerpts(payload.question)
+        except IndexingError:
+            raise HTTPException(503, "The pinned PDF excerpts are unavailable locally.") from None
+        return JSONResponse({"excerpts": [
+            {"text": hit.source_text, "page": hit.page, "heading_path": hit.heading_path,
+             "source_filename": hit.source_filename}
+            for hit in hits
+        ]}, headers={"Cache-Control": "no-store"})
+
+    return app
+
+
+def cloud_error(exc, request_id, telemetry, seconds):
+    provider = getattr(exc, "provider_diagnostic", None) or {}
+    stage = telemetry.get("failed_stage") or provider.get("stage")
+    trace_id = getattr(exc, "trace_id", None)
+    detail = f"Cookr chat failed ({exc.code})."
+    if stage:
+        detail += f" Stage: {stage}."
+    if trace_id:
+        detail += f" Trace ID: {trace_id}."
+
+    body = {
+        "detail": detail,
+        "code": exc.code,
+        "request_id": str(request_id),
+        "trace_id": trace_id,
+        "failed_stage": stage,
+        "elapsed_seconds": round(seconds, 2),
+    }
+    for key in ("node_ms", "transport_retries", "embedding_attempts", "qdrant_search_attempts"):
+        if key in telemetry:
+            body[key] = telemetry[key]
+
+    model_stage = provider.get("stage") or ("verify" if stage == "validate" else stage)
+    failed_call = next(
+        (call for call in reversed(telemetry.get("model_calls", [])) if call.get("stage") == model_stage),
+        {},
+    )
+    call_fields = (
+        "model", "attempts", "validation_error_types", "validation_field_paths",
+        "verification_length_field", "verification_expected_length",
+        "verification_actual_length", "verification_shape_retry",
+        "failover_primary_http_status", "failover_secondary_http_status", "failover_model", "failover_outcome",
+    )
+    if failed_call:
+        body["model_call"] = {key: failed_call[key] for key in call_fields if key in failed_call}
+    if (
+        exc.code.startswith(("provider_", "invalid_model_response")) and (provider or stage in MODEL_STAGES)
+        or exc.code == "deadline_exceeded" and any(
+            call.get("stage") == ("verify" if stage == "validate" else stage) and call.get("attempts", 0) > 0
+            for call in telemetry.get("model_calls", [])
+        )
+    ):
+        body["can_show_excerpts"] = True
+
+    if provider:
+        attempt_fields = (
+            "attempt", "model", "http_status", "timeout_ms", "provider_code", "provider_reason", "field_violations",
+        )
+        body["provider"] = {
+            key: provider[key] for key in ("schema_name", "schema_sha256") if key in provider
+        }
+        body["provider"]["attempts"] = [
+            {key: attempt[key] for key in attempt_fields if key in attempt}
+            for attempt in provider.get("attempts", [])
+        ]
+    return body
+
+
+def cloud_activity(service, result, telemetry, seconds):
+    return {
+        "seconds": round(seconds, 2),
+        "text_provider": (
+            "Claude" if isinstance(service.model, AnthropicChat) else "Gemini"
+        ),
+        "replayed": not telemetry,
+        "model_calls": [
+            {key: call[key] for key in ("stage", "model", "attempts")}
+            for call in telemetry.get("model_calls", [])
+            if call["attempts"] > 0
+        ],
+        "embedding_model": telemetry.get("embedding_model"),
+        "embedding_attempts": telemetry.get("embedding_attempts"),
+        "qdrant_search_attempts": telemetry.get("qdrant_search_attempts"),
+        "collection": service.collection,
+        "thread_id": str(result.thread_id),
+        "trace_id": trace_id_for(result.request_id, result.thread_id),
+    }
+
+
+ANALYTICS_JS = """
+function renderCloudActivity(message, activity) {
+  const panel = document.createElement("details");
+  panel.className = "cloud-activity";
+  panel.open = true;
+
+  const title = document.createElement("summary");
+  title.textContent = activity.replayed
+    ? "Cloud activity · Saved response"
+    : "Cloud activity · " + activity.seconds.toFixed(2) + " s";
+  panel.append(title);
+
+  const grid = document.createElement("dl");
+  grid.className = "cloud-grid";
+
+  function card(label, lines, idLabel, id) {
+    const item = document.createElement("div");
+    const heading = document.createElement("dt");
+    heading.textContent = label;
+    const body = document.createElement("dd");
+    for (const line of lines) {
+      const row = document.createElement("div");
+      row.textContent = line;
+      body.append(row);
+    }
+    if (id) {
+      const copy = document.createElement("button");
+      copy.type = "button";
+      copy.textContent = "Copy " + idLabel;
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(id);
+          copy.textContent = "Copied";
+        } catch {
+          copy.textContent = id;
+        }
+      });
+      body.append(copy);
+    }
+    item.append(heading, body);
+    grid.append(item);
+  }
+
+  const models = new Map();
+  for (const call of activity.model_calls) {
+    if (!models.has(call.model)) models.set(call.model, new Set());
+    models.get(call.model).add(call.stage);
+  }
+  const modelLines = Array.from(models, ([model, stages]) => (
+    model + " · " + Array.from(stages).join(", ")
+  ));
+  card(activity.text_provider ?? "Gemini", modelLines.length
+    ? modelLines
+    : [activity.replayed ? "Saved response reused" : "No model call recorded"]);
+
+  card("Gemini embeddings", [
+    activity.embedding_attempts > 0
+      ? activity.embedding_model + " · " + activity.embedding_attempts + " attempt(s)"
+      : "No embedding call recorded",
+  ]);
+  card("Qdrant Cloud", [
+    activity.replayed ? "Saved response reused" : (activity.qdrant_search_attempts ?? 0) + " search attempt(s)",
+    activity.collection,
+  ]);
+  card("Neon", ["Conversation checkpoint · " + activity.thread_id.slice(0, 8)],
+       "thread ID", activity.thread_id);
+  card("Langfuse", ["Development trace · " + activity.trace_id.slice(0, 8)],
+       "trace ID", activity.trace_id);
+  panel.append(grid);
+  message.append(panel);
+}
+"""
+
+ANALYTICS_CSS = """
+.message.failed {
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 4px 15px 15px 15px;
+  background: #fffdf7;
+}
+.excerpt-action {
+  display: block;
+  margin-top: .75rem;
+  padding: .4rem .7rem;
+  border: 1px solid #a9c2af;
+  border-radius: 7px;
+  background: #f1f5e8;
+  color: #21493f;
+}
+.excerpt-panel:not(:empty) { margin-top: .75rem; }
+.excerpt-panel blockquote {
+  margin: .5rem 0 1rem;
+  padding-left: .75rem;
+  border-left: 2px solid #a9c2af;
+}
+.cloud-activity {
+  margin-top: 1rem;
+  border-top: 1px solid #cddbd2;
+  padding-top: .75rem;
+  color: #21493f;
+  font-size: .875rem;
+  white-space: normal;
+}
+.cloud-activity summary { cursor: pointer; font-weight: 650; }
+.cloud-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: .5rem;
+  margin: .7rem 0 0;
+}
+.cloud-grid > div {
+  background: #f4faf5;
+  border: 1px solid #d9e6da;
+  padding: .65rem .75rem;
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+.cloud-grid dt { font-weight: 650; margin-bottom: .25rem; }
+.cloud-grid dd { margin: 0; }
+.cloud-grid button {
+  margin-top: .4rem;
+  padding: .2rem .45rem;
+  border: 1px solid #a9c2af;
+  border-radius: 5px;
+  background: #fff;
+  color: #21493f;
+  cursor: pointer;
+}
+"""
+
+
+app = create_app()

@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+.pytest_cache/
+data/raw/*
+!data/raw/.gitkeep
+evals/results/
+data/processed/
+
+# Local environment and secrets
+.env
+.env.*
+.venv/
+__pycache__/
+.pytest_cache/

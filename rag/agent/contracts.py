@@ -1,0 +1,101 @@
+"""Public chat and private structured model contracts."""
+
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+Outcome = Literal["answer", "partial_answer", "clarification", "insufficient_evidence"]
+Question = Annotated[str, StringConstraints(min_length=1, max_length=2000, pattern=r"\S")]
+ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=220)]
+ClaimText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=800)]
+HISTORY_LIMIT = 8
+HISTORY_MESSAGE_LIMIT = 2000
+EVIDENCE_LIMIT = 5
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ChatRequest(StrictModel):
+    question: Question
+    thread_id: UUID | None = None
+
+
+class Citation(StrictModel):
+    doc_id: str
+    source_filename: str
+    pdf_sha256: str
+    page: int = Field(ge=1)
+    heading_path: tuple[str, ...]
+    chunk_id: str
+
+
+class ChatResponse(StrictModel):
+    request_id: UUID
+    thread_id: UUID
+    outcome: Outcome
+    text: str
+    citations: list[Citation]
+
+
+class Message(StrictModel):
+    role: Literal["user", "assistant"]
+    content: Annotated[str, StringConstraints(min_length=1, max_length=HISTORY_MESSAGE_LIMIT)]
+
+
+class Resolution(StrictModel):
+    action: Literal["verbatim", "resolved", "clarification"]
+    text: str = Field(max_length=2000)
+
+
+class Rewrite(StrictModel):
+    query: str = Field(max_length=2000)
+
+
+class SupportedFact(StrictModel):
+    statement: ShortText
+    evidence_ids: list[str] = Field(min_length=1, max_length=EVIDENCE_LIMIT)
+
+
+class RequestedDetail(StrictModel):
+    detail: ShortText
+    status: Literal["answered", "missing"]
+
+
+class Assessment(StrictModel):
+    outcome: Outcome
+    supported_facts: list[SupportedFact] = Field(max_length=8)
+    requested_details: list[RequestedDetail] = Field(max_length=8)
+    clarification: str = Field(max_length=300)
+
+    @property
+    def missing_details(self) -> list[str]:
+        return [request.detail for request in self.requested_details if request.status == "missing"]
+
+
+class Excerpt(StrictModel):
+    evidence_id: str
+    quote: ClaimText
+
+
+class Claim(StrictModel):
+    text: ClaimText
+    sources: list[Excerpt] = Field(min_length=1, max_length=EVIDENCE_LIMIT)
+
+
+class Draft(StrictModel):
+    claims: list[Claim] = Field(min_length=1, max_length=8)
+
+
+class AssessedDraft(StrictModel):
+    assessment: Assessment
+    draft: Draft | None
+
+
+class Verification(StrictModel):
+    # The graph checks exact lengths against the current draft and assessment.
+    supported: list[bool]
+    covered: list[bool]
+    missing_parts_are_requests: bool
