@@ -1,15 +1,39 @@
 # Offline PDF ingestion
 
-Run from the repository root in PowerShell. The ingestion command verifies the PDF filename, SHA-256 and physical page count against the Phase 1 manifest. It runs locally with no provider credentials.
+The ingestion pipeline converts the pinned Cookr knowledge-base PDF into page-aware chunks for indexing and offline evaluation. It runs locally without cloud services or provider credentials. Qdrant publication is a separate step.
+
+## Run ingestion on Windows
+
+Start in the repository root with the Python 3.12 virtual environment set up. Place the exact PDF specified in [the corpus manifest](../../evals/corpus.json) in `data/raw/`. The pipeline checks the filename, SHA-256 checksum, and physical page count against the manifest.
 
 ```powershell
 .\.venv\Scripts\uv.exe sync --locked --extra dev --extra eval --extra index
-.\.venv\Scripts\python.exe -m evals.validate
-.\.venv\Scripts\python.exe -m pytest -q
 .\.venv\Scripts\python.exe -m rag.ingestion
+```
 
+To validate the pinned corpus and its annotated evidence, run:
+
+```powershell
+.\.venv\Scripts\python.exe -m evals.validate
+```
+
+## Inspect an ingestion run
+
+Outputs are written under the Git-ignored directory `data/processed/cookr/`. The pipeline updates `current.json` atomically after extraction, chunk validation, and coverage reporting complete. Identical artifacts reuse the same run, and a failed run leaves the previous active run available.
+
+| Artifact | Contents |
+| --- | --- |
+| `chunks.jsonl` | Stable chunk IDs, source filename and checksum, pipeline fingerprint, physical page, page-local position, source offsets, heading path, original source slice, rendered text, and local token count. |
+| `ingestion_report.json` | Source and pipeline settings, pages processed, OCR and table detections, token statistics, and page-specific warnings. |
+| `development_coverage.json` | Development case and evidence IDs, physical pages, contributing chunk IDs, and the failure stage for any missing evidence. |
+
+Use `current.json` to locate the active run:
+
+```powershell
 $root = '.\data\processed\cookr'
-$run = Join-Path $root ((Get-Content -Raw (Join-Path $root 'current.json') | ConvertFrom-Json).run)
+$active = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'current.json') | ConvertFrom-Json
+$run = Join-Path $root $active.run
+
 Get-Content -Raw -Encoding UTF8 (Join-Path $run 'ingestion_report.json')
 $coverage = Get-Content -Raw -Encoding UTF8 (Join-Path $run 'development_coverage.json') | ConvertFrom-Json
 $coverage.counts
@@ -17,29 +41,19 @@ $coverage.spans | Where-Object category -eq 'missing'
 Get-FileHash -Algorithm SHA256 (Join-Path $run 'chunks.jsonl')
 ```
 
-The ignored output directory holds an immutable run with three UTF-8 artifacts. Read `current.json` once to resolve the active run. It changes atomically after extraction, chunk validation and coverage reporting complete. Identical artifacts reuse the same run, and previous runs remain available if publication fails.
+## Extraction, chunking, and evidence
 
-| File | Contents |
-| --- | --- |
-| `chunks.jsonl` | Stable chunk IDs, source filename and hash, pipeline fingerprint, physical page, page-local position, source offsets, heading path, native source slice, rendered text and exact local token count. |
-| `ingestion_report.json` | Source and pipeline settings, physical pages read, OCR pages, table pages, token statistics and page-specific warnings. |
-| `development_coverage.json` | Phase 1 development case IDs, evidence IDs, physical pages, contributing chunk IDs and any missing stage. |
+- **Extraction.** PyMuPDF provides page-local native text blocks. PyMuPDF4LLM supplies heading hierarchy. The pipeline removes known running headers and footers while retaining source references and substantive text. Reconciled tables preserve ordered rows and add column context to rendered text.
+- **Source tracking.** Physical pages and page-local chunk positions are one-based. Source offsets are zero-based character ranges with an exclusive end, measured against the preprocessed page text. Concatenating the source slices in page order reconstructs that text. Rendered text adds heading or table context for retrieval.
+- **Token budget.** A chunk defaults to a hard cap of 400 tokens, including its context prefix. Validation recounts rendered text using the `cl100k_base` vocabulary supplied by `bpe-openai`. Provider token counts may differ. [Tokenizer package](https://pypi.org/project/bpe-openai/)
+- **Evidence coverage.** The coverage report checks whether each annotated development evidence span survives extraction, preprocessing, and chunking. It normalizes whitespace and can match a span across adjacent or overlapping chunks.
+- **Reproducibility.** The fingerprint includes the pipeline version, dependency versions, and settings. Bump the pipeline version when extraction or chunking behavior changes.
 
-## Text, chunks and evidence
+## Optional OCR for scanned pages
 
-PyMuPDF4LLM supplies heading hierarchy. PyMuPDF supplies page-local native text blocks in reading order. Known running furniture is removed at the page margins, while source references and repeated substantive text remain. Reconciled tables preserve ordered, tab-separated rows and carry column context in the rendered text. OCR pages retain recognized paragraphs. Physical pages and page positions are one-based. Source offsets are zero-based half-open character ranges into the preprocessed physical page stream. Concatenating the source slices in page-position order reconstructs that stream. The rendered text adds heading and table context, and the full heading path remains in metadata if the rendered prefix needs shortening. The pipeline version, dependency versions and settings are fingerprinted. Bump the pipeline version when extraction or chunking behavior changes.
+The pinned Cookr PDF needed no OCR. For documents with empty or clearly damaged native text, the pipeline sends the affected pages to Tesseract at 300 DPI. A failed or unusable OCR result identifies the physical page and stops publication of that run.
 
-The `index` extra includes `bpe-openai`, which bundles the `cl100k_base` byte-pair vocabulary. The default hard limit is 400 tokens of rendered text including its prefix, with each chunk recounted at validation. This is an exact local count. Gemini and other providers can tokenize the same text differently. [Bundled tokenizer documentation](https://pypi.org/project/bpe-openai/)
-
-Coverage matches whitespace-normalized evidence against page-local source slices. Adjacent or overlapping ranges can cover a span together. A missing span is labelled extraction, preprocessing or chunking according to the last representation in which it can be located. The coverage report includes development cases only.
-
-## Pinned PDF review
-
-Physical page 5 has a wrapped directory heading above locality lists. The heading path preserves the full title. Pages 7 and 17 present prices in prose, and the chunks retain the starting-price and campaign qualifiers. Page 15 preserves separate payout and termination clauses. On page 25, the layout parser classified some source-register URLs as headings. The extraction keeps those labels and URLs in source order under the register title. The pinned PDF has no detected tables and needed no OCR. Ruled-table continuation and selective OCR routing are covered by fixtures.
-
-## Tesseract
-
-Install Tesseract and the trained language data for any scanned pages. The default executable is `tesseract` on PATH and the default language is `eng`. Use `--tesseract` for an explicit executable path, `--ocr-language eng+tam` for multiple languages, and `--tessdata-dir` if trained data is stored outside Tesseract's default location. Only pages with empty or clearly damaged native text are sent to Tesseract at 300 DPI. A required OCR pass that fails or yields unusable text reports the physical page and stops publication.
+Install Tesseract and the trained data for the languages you need. By default, the command uses `tesseract` from PATH and English (`eng`). On Windows, you can pass the executable explicitly:
 
 ```powershell
 $tesseract = 'C:\Program Files\Tesseract-OCR\tesseract.exe'
@@ -47,3 +61,7 @@ $tesseract = 'C:\Program Files\Tesseract-OCR\tesseract.exe'
 & $tesseract --list-langs
 .\.venv\Scripts\python.exe -m rag.ingestion --tesseract $tesseract --ocr-language eng
 ```
+
+Use `--ocr-language eng+tam` for English and Tamil if both language packs are installed. Use `--tessdata-dir` when trained data is stored outside Tesseract's default location.
+
+For the next step, see [development indexing](../indexing/README.md). For golden cases and evidence validation, see [offline evaluation](../../evals/README.md).

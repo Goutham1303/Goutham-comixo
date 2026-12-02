@@ -1,35 +1,60 @@
 # Development index
 
-Run from the repository root in PowerShell. Use the locked Python 3.12 environment and the existing development Gemini and Qdrant Cloud entries in the local `.env`.
+Build and publish a versioned Qdrant Cloud index from the pinned Cookr corpus. The indexer validates the active ingestion run, stages the candidate collection, and switches the `dev_docs` alias only after the candidate passes verification.
+
+## Prerequisites
+
+Run the commands from the repository root in PowerShell with the locked Python 3.12 environment. Prepare the source chunks first by following the [offline PDF ingestion guide](../ingestion/README.md).
+
+Live publication requires development Gemini and Qdrant Cloud credentials in a local `.env`, a cluster that supports BM25 cloud inference, collection metadata, and insert-only point updates, and a Qdrant key authorized to manage the development collections and alias. The CLI requires `APP_ENV=dev` for publication and limits writes to `dev_docs` and its versioned collections. [Qdrant Cloud inference](https://qdrant.tech/documentation/embeddings/qdrant-cloud-inference/) · [Point update modes](https://qdrant.tech/documentation/concepts/points/#update-mode) · [Collection metadata](https://qdrant.tech/documentation/manage-data/collections/#collection-metadata)
+
+## Validate and publish
+
+Install the locked dependencies, validate the corpus, and preview the index:
 
 ```powershell
 .\.venv\Scripts\uv.exe sync --locked --extra dev --extra eval --extra index
 .\.venv\Scripts\python.exe -m evals.validate
-.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m pytest -q tests/unit
 .\.venv\Scripts\python.exe -m rag.indexing --dry-run
-.\.venv\Scripts\python.exe -m rag.indexing --publish
+```
+
+Dry run is the default and makes no provider calls. It verifies the selected ingestion run and the evidence used by the development smoke checks. It reports the chunk file digest, index fingerprint, expected point count, and target collection name.
+
+To publish to the development cluster, run:
+
+```powershell
 .\.venv\Scripts\python.exe -m rag.indexing --publish
 ```
 
-Dry run is also the default. It verifies the selected ingestion run and development smoke evidence locally, and prints the byte digest, index fingerprint, expected count and collection name. Use a managed development cluster endpoint with Qdrant Cloud inference enabled and a key with development collection and alias permissions. Live mode enforces `APP_ENV=dev` and keeps writes under `dev_docs` and its versioned collection names.
+The indexer verifies the candidate collection and runs dense and BM25 smoke searches before switching the alias. Reports are written to the Git-ignored `data/processed/cookr/indexing/` directory. Check the initial and final alias targets, verified point count, embedding attempts, and smoke results.
 
 ## Index contract
 
-The exact Phase 2 `chunks.jsonl` bytes and the effective indexing contract determine the collection name. Each chunk maps to a UUIDv5 and retains its original ID, PDF provenance, headings and text in its payload. The indexer sends batches of at most 16 rendered chunks to Gemini. It pairs the ordered response with the original inputs after checking the count and L2-normalizes each valid 768-dimensional vector. It uses `RETRIEVAL_DOCUMENT` for indexing and `RETRIEVAL_QUERY` for the dense smoke query. [Gemini embedding documentation](https://ai.google.dev/gemini-api/docs/embeddings)
+| Component | Contract |
+| --- | --- |
+| Collection version | Derived from the exact `chunks.jsonl` bytes and the effective indexing settings. |
+| Points and payloads | Each chunk maps to a UUIDv5. Its payload retains the original chunk ID, PDF provenance, headings, and text. |
+| Dense field | `dense` uses cosine similarity over L2-normalized, 768-dimensional `gemini-embedding-001` vectors. |
+| Embedding requests | Batches contain up to 16 rendered chunks. The indexer checks response count before pairing vectors with the inputs in order. It uses `RETRIEVAL_DOCUMENT` for indexing and `RETRIEVAL_QUERY` for the dense smoke check. |
+| Sparse field | `bm25` uses sparse vectors with IDF. Qdrant Cloud receives chunk or query text as a `Document` with model `qdrant/bm25`. |
 
-The default vector fields are `dense` (768-dimensional cosine) and `bm25` (sparse with IDF). Qdrant Cloud receives the chunk or query text as a `Document` with model `qdrant/bm25`. Confirm that the cluster supports collection metadata and insert-only upserts. [Qdrant Cloud inference](https://qdrant.tech/documentation/embeddings/qdrant-cloud-inference/) · [Qdrant point updates](https://qdrant.tech/documentation/concepts/points/#update-mode) · [Qdrant collection metadata](https://qdrant.tech/documentation/manage-data/collections/#collection-metadata)
+[Gemini embedding documentation](https://ai.google.dev/gemini-api/docs/embeddings)
 
-The dense check paraphrases development case `cookr-010` about choosing subscription meals and delivery days. The independent BM25 check uses `Ambattur-01 Ambattur-02` from `cookr-006`. Each requires an evidence-bearing chunk in its own top five and records rank, physical page, and heading.
+The dense smoke check uses a paraphrased subscription question from `cookr-010`. The independent BM25 check searches for `Ambattur-01 Ambattur-02` from `cookr-006`. Each check requires a chunk containing the annotated evidence in its own top five and records the matching rank, physical page, and heading.
 
-## Publication and recovery
+## Recover or rerun a publication
 
-Use one publisher for the development cluster across all workstations and jobs. The CLI locks its workspace and rechecks the alias before publication. Qdrant applies the switch atomically and its alias API provides no compare-and-swap against an expected previous target. Coordinate dashboard changes with the same publisher. If an interrupted process leaves `data/processed/cookr/indexing/publisher.lock`, confirm the recorded process has exited before removing the lock. [Qdrant alias operations](https://api.qdrant.tech/api-reference/aliases/update-aliases)
+Use a single publisher for the development cluster across workstations and jobs. The CLI lock protects one workspace. Qdrant applies the alias switch atomically, and coordination across workspaces is still required because the alias operation has no compare-and-swap against an expected target. Coordinate dashboard changes with the same publisher. [Qdrant alias operations](https://api.qdrant.tech/api-reference/aliases/update-aliases)
 
-If a build is interrupted or Gemini throttles a batch, rerun after the quota window. The indexer verifies the staged schema, ownership, UUIDs, vectors and payloads, and inserts only missing points. It verifies the full candidate and executes both smoke searches before moving the alias. On an unchanged active run, it verifies the full live inventory and checks the stored smoke receipt. The report labels those ranks as prior verified results, and embedding and upsert counts should be zero.
+- **Interrupted build or rate limit.** Rerun publication when the provider is available. The indexer verifies staged ownership, schema, point IDs, vectors, and payloads, then inserts missing points. Provider errors report the operation and document batch number where applicable.
+- **Unchanged active index.** The indexer verifies the live inventory and checks the stored smoke receipt. The report labels the smoke ranks as prior verified results. New embedding and upsert counts should be zero.
+- **Stale workspace lock.** If an interrupted process leaves `data/processed/cookr/indexing/publisher.lock`, confirm that the recorded process has exited before removing the lock.
+- **Alias name already used by a physical collection.** Coordinate a migration with its readers before reserving `dev_docs` as an alias. The indexer preserves physical collections.
 
-If `dev_docs` is a physical collection, agree on a migration and cutover with its readers before reserving that name for an alias. The indexer preserves physical collections. Each invocation that can write a local report puts it in the ignored `data/processed/cookr/indexing/` directory. Read the initial and final alias targets, verified point count, embedding attempt counters and smoke status there. Provider errors identify the operation and, for document batches, the batch number.
+## Roll back the alias
 
-For rollback, verify that the current alias still points to the release being rolled back and that the recorded previous target exists and is ready. With the publisher idle, send the following in the development Qdrant console, replacing `<verified-previous-collection>` with the previous target:
+Confirm the alias still points to the version being rolled back, the recorded previous collection exists and is ready, and the publisher is idle. Then send this request in the development Qdrant console, substituting the verified previous collection:
 
 ```http
 POST /collections/aliases
@@ -41,4 +66,4 @@ POST /collections/aliases
 }
 ```
 
-Verify the result with `GET /aliases`. First publication from an absent alias has no previous target. Collection deletion is a separate operation.
+Check the alias with `GET /aliases`. A first publication with no previous alias target has no target to restore through this procedure. Collection deletion is a separate operation.

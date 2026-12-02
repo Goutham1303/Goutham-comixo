@@ -1,80 +1,104 @@
-# Cookr offline evaluation
+# Cookr evaluation
 
-`corpus.json` pins the sole factual source by filename, SHA-256 and physical page count. Keep `Cookr_Detailed_Website_Knowledge_Base.pdf` in `data/raw/`. The validator reads its bytes locally and uses PyMuPDF, the extraction engine also used by the indexing extra, for page text. It verifies excerpts after normalizing whitespace. Validation and scoring run without provider credentials.
+Use this guide to validate the pinned PDF and golden cases, score retrieval from saved rankings, and evaluate the live answer workflow. Corpus validation and ranking-file scoring run locally without provider credentials. Answer evaluation and the FastAPI smoke check use development cloud services.
 
-## Golden case schema
+## Set up and validate the corpus
 
-Each line in `golden.jsonl` contains one case.
+Run commands from the repository root in Windows PowerShell with the Python 3.12 virtual environment set up. Place `Cookr_Detailed_Website_Knowledge_Base.pdf` in `data/raw/`. The [corpus manifest](corpus.json) records the source filename, SHA-256 checksum, and physical page count. The validator reads the local PDF with PyMuPDF and checks annotated excerpts after normalizing whitespace.
+
+```powershell
+.\.venv\Scripts\uv.exe sync --locked --extra dev --extra eval --extra index
+$py = '.\.venv\Scripts\python.exe'
+& $py -m evals.validate
+& $py -m pytest -q .\tests\unit\test_eval_validation.py .\tests\unit\test_eval_metrics.py
+```
+
+## Read and maintain the golden dataset
+
+Each line in [`golden.jsonl`](golden.jsonl) is one case. The draft contains 48 development cases and 12 held-out cases. Keep variants of the same intent in one split. Tune on `dev` and select `held_out` after freezing the candidate configuration.
 
 | Field | Contents |
 | --- | --- |
-| `id`, `intent_group` | Stable case ID and shared intent for related variants. Keep each intent group in one split. |
-| `split`, `tags`, `question` | `dev` or `held_out`, coverage tags and the user question. |
-| `expected_outcome` | `answer`, `partial_answer`, `clarification` or `insufficient_evidence`. |
-| `expected_answer` | Concise reference response for answer, partial answer and abstention. |
+| `id`, `intent_group` | Stable case ID and the shared intent for related variants. |
+| `split`, `tags`, `question` | Dataset split (`dev` or `held_out`), coverage tags, and the user question. |
+| `expected_outcome` | `answer`, `partial_answer`, `clarification`, or `insufficient_evidence`. |
+| `expected_answer` | Concise reference response for full answers, partial answers, and abstentions. |
 | `supported_facts`, `missing_parts` | Required lists for partial answers. |
-| `expected_clarification` | The question the assistant should ask for a clarification case. |
-| `review_note` | Relevant sections and alternative terms checked for insufficient evidence. Partial answers may also record their review. |
-| `prior_turns` | Earlier turns in order, each with `role` and `content`. Present only when tagged `follow_up`. |
-| `evidence` | One entry per required supporting span, each with `doc_id`, 1-based physical `page`, `heading` (null if unavailable) and exact `excerpt`. Required for answer and partial answer. Empty for clarification and insufficient evidence. |
+| `expected_clarification` | The question the assistant should ask in a clarification case. |
+| `review_note` | Sections and alternative search terms checked for insufficient evidence. Partial answers may also include review notes. |
+| `prior_turns` | Ordered earlier messages, each containing `role` and `content`. Used only for cases tagged `follow_up`. |
+| `evidence` | One entry per required span with `doc_id`, one-based physical `page`, `heading` (nullable), and exact `excerpt`. Required for answers and partial answers. Empty for clarification and insufficient evidence. |
 
-## Author and review
+Check evidence against the rendered PDF if extraction is unclear. Cite every span needed for a multipart answer and preserve which clause, listing, or campaign supports each claim. For a missing detail, check the relevant sections and alternative terms, then record what you checked. Revalidate after edits. When changing the PDF version, review the evidence and outcome labels before updating the manifest.
 
-Read the PDF in physical page order and open the rendered page when extraction makes a passage unclear. Cite every span needed to support a multipart answer. Preserve which clause, listing or campaign makes each claim, particularly when sources differ. For unsupported parts, check the relevant sections, search alternative terms and record what you checked. Revalidate after editing. For a new PDF version, recheck all evidence and labels before updating the manifest.
+Before using the draft as a release benchmark, have a second reviewer check the labels against the pinned PDF. Prioritize `cookr-025` (payout schedules), `cookr-030` (network counts), `cookr-040` (notice periods), `cookr-046` (campaign prices), and `cookr-049` (allergen ambiguity).
 
-The draft has 48 development and 12 held-out cases. Tune on `dev`. Select `held_out` explicitly after parameters are frozen. Before treating the draft as a benchmark, have a second reviewer check the labels against the pinned PDF, especially `cookr-025` (payout schedules), `cookr-030` (network counts), `cookr-040` (notice periods), `cookr-046` (campaign prices) and `cookr-049` (allergen ambiguity in the source coverage).
+## Score saved retrieval rankings
 
-## Retrieval scoring contract
+After ingestion, map each ranked chunk to the gold spans it covers for the current question. Generate each covered span's ID with `evals.metrics.evidence_id(span)`, which uses the document ID, physical page, and whitespace-normalized excerpt. Use the same corpus manifest for dataset validation and ranking generation. See the [retrieval benchmark guide](../rag/retrieval/README.md).
 
-After ingestion, map each ranked chunk to the gold spans it covers for that case. Call `evals.metrics.evidence_id(span)` on each covered gold entry. The ID depends on the document ID, physical page and whitespace-normalized excerpt. Use the same corpus manifest for dataset and chunk mapping.
+The input is a JSON object keyed by case ID. Each value lists the retrieved results in order, with an array of matched evidence IDs per result. An empty array still occupies a rank. This example has its first hit at rank 2:
 
-Supply a JSON object keyed by case ID. Each value is an array in retrieval order, with one array of evidence IDs per ranked result. An empty inner array represents a result with no mapped gold evidence and still occupies a rank. For example, `{"cookr-001": [[], ["<evidence ID>"]]}` represents a hit at rank 2.
-
-Recall@k counts unique gold spans matched within the first k results and divides by the number of unique gold spans. Reciprocal rank uses the first matching result within k and is zero for a miss. The report averages both values across cases with gold evidence, lists cases without gold separately and flags absent rankings, which score as misses. Case-level metrics are included for inspection. Both the CLI and Python API default to `dev`.
-
-## PowerShell
-
-Run these from the repository root. If the evaluation dependencies are missing, install them into the Python 3.12 virtual environment first.
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install PyMuPDF pytest
-.\.venv\Scripts\python.exe -m evals.validate
-.\.venv\Scripts\python.exe -m pytest -q .\tests\unit\test_eval_validation.py .\tests\unit\test_eval_metrics.py
+```json
+{"cookr-001": [[], ["<evidence ID>"]]}
 ```
 
-Once a chunk-to-evidence mapping produces a rankings file, score it with the same environment.
-
 ```powershell
-.\.venv\Scripts\python.exe -m evals.metrics --rankings .\evals\results\rankings.json --k 5
-.\.venv\Scripts\python.exe -m evals.metrics --rankings .\evals\results\held_out_rankings.json --k 5 --split held_out
+& $py -m evals.metrics --rankings .\evals\results\rankings.json --k 5
+& $py -m evals.metrics --rankings .\evals\results\held_out_rankings.json --k 5 --split held_out
 ```
 
-## Phase 6 answer evaluation
+- **Recall@k** is the fraction of unique gold spans matched in the first `k` results.
+- **Reciprocal rank** is `1 / rank` for the first match within `k`, or zero for a miss. **MRR@k** averages that value across cases with gold evidence.
+- The report includes per-case scores, lists cases without gold evidence separately, and flags absent rankings as misses. The CLI and Python API default to `dev`.
 
-Run these commands from the repository root. The dry run reads the local model settings and index artifacts. It lists every selected ID, expected outcome counts and the redacted candidate configuration. The single-case evaluator uses in-memory threads. The focused FastAPI check for the same question uses Neon and writes the response and trace ID for manual PDF review.
+## Evaluate the answer workflow
+
+Prepare the published development index and model settings before live evaluation. The dry run reads local settings and index artifacts and prints selected case IDs, expected outcome counts, and the redacted candidate configuration.
 
 ```powershell
-$py = '.\.venv\Scripts\python.exe'
 & $py -m evals.answers --dry-run --no-judge
 & $py -m evals.answers --dry-run --case-id cookr-027 --no-judge
-& $py -m evals.chat_live --partial
 & $py -m evals.answers --case-id cookr-027 --batch-size 1 --no-judge
-$cp = 'evals/results/phase6/dev-candidate/checkpoint.json'
-& $py -m evals.answers --checkpoint $cp --batch-size 5 --no-judge
-# Resume the same selection and configuration after checking its pause reason.
-& $py -m evals.answers --checkpoint $cp --batch-size 5 --no-judge
-(Get-Content -Raw $cp | ConvertFrom-Json).summary | ConvertTo-Json -Depth 8
 ```
 
-Batch size caps the number of unfinished cases processed per invocation. The default selection is the full development split. Batch size can change on resume. An explicit checkpoint detects model, source, dataset, candidate and selection mismatches. A fresh default path is derived from that identity. Results and locks live under the ignored `evals/results/` directory. A stale `benchmark.lock` from an interrupted process can be removed after confirming no evaluator is using that directory.
-
-Each workflow response and subsequent judge result is written by atomic replacement. A judge failure leaves the response available for independent retry. A 429 pauses the batch, with an earliest resume time when supplied. A provider HTTP 400 blocks further requests in that checkpoint pending diagnosis. Other workflow failures can be retried after untouched cases. The graph always verifies factual answers. Omit `--no-judge` for separate post-hoc grading in a judge-enabled run.
-
-The summary gives counts and denominators. Completion and selected accuracy include the entire selection. Completed accuracy, false answers, unnecessary abstentions and follow-up accuracy use the applicable completed cases. Citation validity compares metadata to the pinned chunk inventory. Citation support and factual correctness use only successful independent judgments. A null rate means no observations. Workflow latency excludes the post-hoc judge, startup and checkpoint IO. Attempt latency includes failed and repeated workflow attempts. Provider calls count transport attempts, including retries. Inspect the case response, expected outcome, evidence-span mapping, failed stage and physical page before attributing errors. Compare settings using identical case IDs and distinguish completion differences.
-
-For release, first agree on the shipping model and acceptance criteria and freeze a Git revision. Prepare `release-contract.json` containing the exact `candidate` and `golden_sha256` from the frozen dry run, a boolean `judge_enabled`, and the agreed `acceptance_criteria`. The example requests judging and selects the complete held-out split explicitly. Repeat the same command for subsequent batches.
+The single-case evaluator uses in-memory threads. The focused FastAPI check uses Neon and records the response and trace ID for manual review against the PDF. Complete the [chat API setup](../rag/agent/README.md) first.
 
 ```powershell
-.\.venv\Scripts\python.exe -m evals.answers --split held_out --release-contract .\release-contract.json --batch-size 5 --checkpoint evals/results/phase6/release/checkpoint.json
+& $py -m evals.chat_live --partial
 ```
 
+### Run or resume a development batch
+
+```powershell
+$checkpoint = 'evals/results/phase6/dev-candidate/checkpoint.json'
+& $py -m evals.answers --checkpoint $checkpoint --batch-size 5 --no-judge
+(Get-Content -Raw -Encoding UTF8 $checkpoint | ConvertFrom-Json).summary | ConvertTo-Json -Depth 8
+```
+
+Batch size caps how many unfinished cases the invocation processes. The default selection is the full `dev` split. To resume, check the pause reason and rerun with the same checkpoint, case selection, and candidate configuration. Batch size can change. The checkpoint detects mismatches in the model, source, dataset, candidate, or selection. Use a fresh checkpoint for a different configuration. Outputs and locks are Git-ignored under `evals/results/`. Remove a stale `benchmark.lock` only after confirming that no evaluator is using that directory.
+
+Workflow responses and subsequent judge results are saved atomically, so a failed judge call leaves the response available for grading on retry. HTTP `429` pauses the batch and records the earliest resume time when available. Provider HTTP `400` blocks further requests in that checkpoint pending diagnosis. Other workflow failures can be retried after untouched cases.
+
+The graph verifies factual answers during the workflow. Omitting `--no-judge` adds a separate post-hoc grade for factual correctness and citation support.
+
+### Interpret the summary
+
+| Metric group | Denominator or scope |
+| --- | --- |
+| Completion and selected accuracy | Entire case selection. |
+| Completed accuracy, false answers, unnecessary abstentions, and follow-up accuracy | Applicable completed cases. |
+| Citation validity | Citation metadata checked against the pinned chunk inventory. |
+| Citation support and factual correctness | Successful independent judgments only. A null rate means there were no observations. |
+| Workflow latency | Excludes the post-hoc judge, startup, and checkpoint I/O. |
+| Attempt latency and provider calls | Attempt latency includes failed and repeated workflow attempts. Provider counts include transport retries. |
+
+Compare candidates on identical case IDs and report completion differences. When diagnosing a miss, inspect the response, expected outcome, evidence mapping, failed stage, and physical PDF page.
+
+## Run the held-out release evaluation
+
+Agree on the shipping candidate and acceptance criteria, then freeze the Git revision. Create `release-contract.json` with the exact `candidate` and `golden_sha256` from the frozen dry run, the boolean `judge_enabled`, and the agreed `acceptance_criteria`. The command below selects the full held-out split with independent judging enabled, so set `judge_enabled` to `true` in the contract. Repeat the same command to process subsequent batches.
+
+```powershell
+& $py -m evals.answers --split held_out --release-contract .\release-contract.json --batch-size 5 --checkpoint evals/results/phase6/release/checkpoint.json
+```

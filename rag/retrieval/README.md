@@ -1,43 +1,81 @@
-# Development retrieval and benchmark
+# Development retrieval and benchmarking
 
-Run from the repository root in Windows PowerShell. Use the locked Python 3.12 environment and the existing development entries in the local .env.
+This guide shows how to search the published Cookr development index, compare retrieval methods, and interpret benchmark results. Live retrieval uses a read-only Qdrant interface.
+
+## Prerequisites
+
+Run the commands from the repository root in Windows PowerShell with the Python 3.12 virtual environment set up. For live searches, configure development Gemini and Qdrant Cloud credentials in a local `.env`. Voyage credentials are needed for methods that use Voyage reranking. Prepare the index using the [development indexing guide](../indexing/README.md).
 
 ```powershell
 .\.venv\Scripts\uv.exe sync --locked --extra dev --extra eval --extra index
 .\.venv\Scripts\python.exe -m evals.validate
-$testTemp = Join-Path '.\evals\results' ('pytest-' + [guid]::NewGuid().ToString('N'))
-.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider --basetemp $testTemp
-.\.venv\Scripts\python.exe -m evals.benchmark --dry-run
-.\.venv\Scripts\python.exe -m evals.benchmark --smoke
-.\.venv\Scripts\python.exe -m evals.benchmark
+.\.venv\Scripts\python.exe -m pytest -q tests/unit
+```
+
+A live session resolves `dev_docs` once, matches it to the fingerprinted collection for the selected ingestion run, and checks the publication receipt, vector schema, point UUIDs, payloads, and vector inventory. All searches in that session use the resolved physical collection.
+
+## Run a single search
+
+```powershell
 .\.venv\Scripts\python.exe -m rag.retrieval 'Does the Chennai directory distinguish Ambattur-01 from Ambattur-02?' --method bm25
 ```
 
-The live commands resolve dev_docs once, require its exact fingerprinted collection from the selected immutable ingestion run, and verify the Phase 3 receipt, vector schema, point UUIDs, payloads and vector inventory. Every search uses the resolved physical collection. The retrieval session exposes Qdrant read operations only.
+| CLI method | How it ranks chunks |
+| --- | --- |
+| `dense` | Uses a normalized Gemini query embedding to search the dense vector field. |
+| `bm25` | Uses Qdrant's server-side BM25 inference for sparse keyword search. |
+| `rrf`, `dbsf` | Fuse up to 50 dense and 50 sparse candidates in Qdrant and keep up to 20 unique chunks. |
+| `rrf_voyage`, `dbsf_voyage` | Apply Voyage `rerank-3-lite` to the fused candidates and keep up to five. |
 
-## Retrieval interface
+Results include ranks, scores, source metadata, and both the original source text and rendered search text. Voyage results also carry the original fusion rank and score. A valid search with no hits returns an empty list. Provider and response failures surface as errors.
 
-Use search_session(plan, settings) from rag.retrieval.session to get a Retriever and pin-verification metadata. Load a plan with load_index_input from rag.indexing.inputs and settings with load_search_settings from rag.retrieval.search. On the Retriever, call dense(question), sparse(question), hybrid(question, fusion), or rerank(question, fused). Call embedding(question) once and pass vector= to share it across methods, as the benchmark does. The single-question CLI accepts dense, bm25, rrf, dbsf, rrf_voyage and dbsf_voyage. Results include chunk provenance, source text, rendered text, rank and score. Voyage results retain the original fusion rank and score in separate fields. Valid empty searches return an empty list. Provider and response failures surface as errors.
+### Python interface
 
-The dense query uses the Phase 3 Gemini task, dimensionality and L2 policy. Qdrant receives a server-side BM25 Document for the sparse query and for the sparse hybrid prefetch. Each hybrid query applies native RRF or DBSF after up to 50 candidates per leg and keeps up to 20 unique chunks. Voyage rerank-3-lite scores those same ordered chunks and keeps up to five. [Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings) · [Qdrant hybrid queries](https://qdrant.tech/documentation/hybrid-queries/) · [Voyage rerank response](https://docs.voyageai.com/reference/reranker-api-1)
+Load the index plan with `load_index_input` from `rag.indexing.inputs` and search settings with `load_search_settings` from `rag.retrieval.search`. Open `search_session(plan, settings)` from `rag.retrieval.session` to obtain a `Retriever` and index verification metadata.
 
-## Benchmark artifacts and scoring
+Call `dense(question)`, `sparse(question)`, `hybrid(question, fusion)`, or `rerank(question, fused)` on the retriever. When comparing dense and hybrid methods for the same question, call `embedding(question)` once and pass the resulting vector through `vector=`, as the benchmark does.
 
-The dry run validates the local corpus manifest, immutable chunks and development cases. The smoke run selects cookr-006 and cookr-010. The full run uses development questions verbatim and identifies follow-ups in the report. Both use the published retrieval budgets. Gold labels are applied after ranking. A cross-chunk match receives credit at the first rank whose prefix covers the full span on its physical page. Multiple occurrences of the same excerpt can satisfy the same label.
+[Gemini embeddings](https://ai.google.dev/gemini-api/docs/embeddings) · [Qdrant hybrid queries](https://qdrant.tech/documentation/hybrid-queries/) · [Voyage reranker API](https://docs.voyageai.com/reference/reranker-api-1)
 
-The CLI prints the report path under the ignored evals/results/phase4 directory. That directory contains checkpoint.json, report.json, and a rankings JSON plus scored JSONL for each method. Use the paired scored dataset to reproduce metrics even if some cases failed.
+## Benchmark retrieval
+
+Choose the command for the run you need:
+
+| Run | Command | Scope |
+| --- | --- | --- |
+| Local validation | `python -m evals.benchmark --dry-run` | Validates the corpus manifest, immutable chunks, and development cases locally. |
+| Live smoke test | `python -m evals.benchmark --smoke` | Runs cases `cookr-006` and `cookr-010` against the published index. |
+| Full development benchmark | `python -m evals.benchmark` | Runs development questions verbatim and identifies follow-ups in the report. |
+
+For example, to run the smoke test with the project environment:
+
+```powershell
+.\.venv\Scripts\python.exe -m evals.benchmark --smoke
+```
+
+Live runs use the published retrieval budgets and apply gold evidence labels after ranking. When a passage spans multiple chunks, it receives credit at the first rank where the retrieved prefix covers the full span on its physical page. Any complete occurrence of the same excerpt can satisfy that label.
+
+### Read and reproduce the results
+
+The benchmark prints its report path under the Git-ignored `evals/results/phase4/` directory. The run directory contains `checkpoint.json`, `report.json`, and a rankings JSON and scored JSONL file for each method. Use the paired files to reproduce metrics from a run with partial failures.
 
 ```powershell
 $benchDir = '<directory printed by the benchmark>'
 .\.venv\Scripts\python.exe -m evals.metrics --dataset (Join-Path $benchDir 'rrf.scored.jsonl') --rankings (Join-Path $benchDir 'rrf.rankings.json') --k 5
 ```
 
-Report denominators include only successful cases with evidence for Recall and MRR. Clarification and insufficient-evidence outcomes are listed separately. Compare methods in the same matched-coverage group. Per-case evidence ranks and stage outputs distinguish retrieval misses, fusion cutoffs, reranker misses and provider failures. Latency percentiles use successful samples and cover the stages a standalone method would need, including Gemini for dense and hybrid. They exclude checkpoint IO, local scoring, explicit pacing and the one-time index verification. Provider attempt totals include recorded failures and retries. Index verification reads are reported separately.
+- **Quality.** Recall and MRR use successful cases with annotated evidence. Clarification and insufficient-evidence cases appear separately. Compare methods within the same matched-coverage group. Use per-case ranks to distinguish retrieval misses, fusion cutoffs, reranking misses, and provider failures.
+- **Latency.** Percentiles use successful samples and cover the stages the method would need when run on its own, including Gemini embedding for dense and hybrid search. They exclude checkpoint I/O, local scoring, explicit pacing, and one-time index verification.
+- **Provider attempts.** Totals include recorded retries and failures. Index verification reads are reported separately.
 
-## Resume after throttling
+## Resume after rate limits
 
-Exit code 2 indicates an incomplete benchmark. A provider HTTP 429 pauses requests to that provider for the invocation and saves completed stages. RRF reranking is attempted before optional DBSF reranking. Rerun the same configuration after the quota window. To space Voyage requests, add --voyage-interval with the interval in seconds. Pacing can change on a resume with the same checkpoint. To start a separate run, use --output-root with a fresh directory. The --rrf-only option selects a separate benchmark without DBSF.
+Exit code `2` indicates an incomplete run. An HTTP 429 pauses requests to the affected provider for the rest of that invocation, and the benchmark checkpoints completed stages. RRF reranking runs before optional DBSF reranking.
+
+Rerun the same benchmark configuration after the quota window to resume. You can adjust Voyage pacing without creating a new checkpoint:
 
 ```powershell
 .\.venv\Scripts\python.exe -m evals.benchmark --voyage-interval 5
 ```
+
+Keep `--smoke` or other run-selection flags from the original invocation when resuming. Use `--output-root` with a fresh directory to start a separate run. Use `--rrf-only` to run a separate benchmark that excludes DBSF.
