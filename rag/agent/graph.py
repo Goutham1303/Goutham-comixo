@@ -49,6 +49,9 @@ class Turn:
     evidence_nonce: str = field(default_factory=lambda: uuid4().hex[:12])
     local_diagnostic: dict | None = field(default=None, repr=False)
 
+    debug_calls: dict | None = field(default=None, repr=False)
+    debug_retrievals: list = field(default_factory=list, repr=False)
+
     def guard(self):
         remaining = self.deadline - monotonic()
         if remaining <= 0:
@@ -58,7 +61,25 @@ class Turn:
     def ask(self, stage, instruction, schema, data):
         self.guard()
         rules = prompts.UPLOAD_RULES if self.uploaded_document else prompts.RULES
-        return self.model.ask(stage, rules + instruction, schema, data, self)
+        instruction = rules + instruction
+        if self.debug_calls is None:
+            return self.model.ask(stage, instruction, schema, data, self)
+        first = len(self.calls)
+        output = None
+        try:
+            result = self.model.ask(stage, instruction, schema, data, self)
+            output = result.model_dump(mode="json")
+            return result
+        except ChatError as exc:
+            output = {"error_code": exc.code}
+            raise
+        finally:
+            for index in range(first, len(self.calls)):
+                debug = self.debug_calls.setdefault(index, {})
+                debug["input"] = {"instruction": instruction, "data": data, "schema": schema.__name__}
+                # A failed provider during model failover has its own observation.
+                if index == len(self.calls) - 1:
+                    debug["output"] = output
 
     @property
     def uploaded_document(self):
@@ -162,10 +183,17 @@ def retrieve(state, turn):
     for hit in hits:
         unique.setdefault(hit.chunk_id, hit)
     attempt = int(state.get("rewritten", False)) + 1
-    return {"evidence": {
+    evidence = {
         f"E{index}-{attempt}-{turn.evidence_nonce}": hit
         for index, hit in enumerate(list(unique.values())[:EVIDENCE_LIMIT], 1)
-    }}
+    }
+    if turn.debug_calls is not None:
+        turn.debug_retrievals.append((state["query"], [
+            {"evidence_id": key, "chunk_id": hit.chunk_id, "source_filename": hit.source_filename,
+             "page": hit.page, "heading_path": hit.heading_path, "source_text": hit.source_text}
+            for key, hit in evidence.items()
+        ]))
+    return {"evidence": evidence}
 
 
 def source_data(state):

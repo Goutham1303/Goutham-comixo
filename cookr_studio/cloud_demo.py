@@ -29,6 +29,7 @@ from cookr_studio.documents import (
 from cookr_studio.search import DocumentSearch, tokens
 from evals.validate import MANIFEST_PATH
 from rag.agent.anthropic_chat import AnthropicChat
+from rag.agent.openrouter_chat import OpenRouterChat
 from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError
 from rag.agent.gemini import Gemini
@@ -177,10 +178,10 @@ def create_app(service_factory=live_service) -> FastAPI:
                         raise HTTPException(503, "Set COOKR_STUDIO_SECONDARY_MODEL to a Gemini model ID.")
                     options = {"secondary_model": secondary_model} if secondary_model else {}
                     service = setup.enter_context(service_factory(persistent=True, **options))
-                    if not isinstance(service.model, (Gemini, AnthropicChat)):
+                    if not isinstance(service.model, (Gemini, AnthropicChat, OpenRouterChat)):
                         raise HTTPException(
                             503,
-                            "Set CHAT_PROVIDER to gemini or anthropic and restart Studio.",
+                            "Set CHAT_PROVIDER to gemini, anthropic or openrouter and restart Studio.",
                         )
                     if not isinstance(service.threads, PostgresThreads):
                         raise HTTPException(503, "The demo requires the persistent Postgres chat store.")
@@ -427,11 +428,14 @@ def cloud_error(exc, request_id, telemetry, seconds):
 
 
 def cloud_activity(service, result, telemetry, seconds, collection):
+    text_provider = "Gemini"
+    if isinstance(service.model, AnthropicChat):
+        text_provider = "Claude"
+    elif isinstance(service.model, OpenRouterChat):
+        text_provider = "OpenRouter"
     return {
         "seconds": round(seconds, 2),
-        "text_provider": (
-            "Claude" if isinstance(service.model, AnthropicChat) else "Gemini"
-        ),
+        "text_provider": text_provider,
         "replayed": not telemetry,
         "model_calls": [
             {key: call[key] for key in ("stage", "model", "attempts")}

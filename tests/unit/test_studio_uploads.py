@@ -15,6 +15,7 @@ from cookr_studio.search import DocumentSearch
 from evals.validate import CORPUS_DIR
 from rag.agent.anthropic_chat import AnthropicChat
 from rag.agent.gemini import Gemini
+from rag.agent.openrouter_chat import OpenRouterChat
 from rag.agent.service import ChatService
 from rag.indexing.inputs import IndexContract, IndexingError, Settings
 from rag.indexing.uploads import UPLOADS_COLLECTION, UploadIndex
@@ -171,6 +172,20 @@ def studio_uploads(monkeypatch, request):
         adapter = AnthropicChat(SimpleNamespace(with_options=lambda **_: SimpleNamespace(
             messages=SimpleNamespace(parse=parse),
         )), "fixture-claude", 12, 0)
+    elif text_provider == "OpenRouter":
+        def complete(**kwargs):
+            assert kwargs["extra_body"] == {"provider": {"require_parameters": True}}
+            assert kwargs["response_format"]["json_schema"]["strict"]
+            system, user = kwargs["messages"]
+            response = generate_content(contents=user["content"], system=system["content"])
+            return SimpleNamespace(usage=None, choices=[
+                SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=response.text)),
+            ])
+
+        client = SimpleNamespace(with_options=lambda **_: SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=complete)),
+        ))
+        adapter = OpenRouterChat(client, "google/gemini-3.8-flash", 12, 0)
     else:
         adapter = Gemini(gemini, "fixture-generate", "fixture-verify", 12, 0)
 
@@ -276,7 +291,7 @@ def test_upload_size_limit_prevents_indexing(studio_uploads, monkeypatch):
     assert response.status_code == 413 and not studio_uploads.factory_calls
 
 
-@pytest.mark.parametrize("studio_uploads", ["Gemini", "Claude"], indirect=True)
+@pytest.mark.parametrize("studio_uploads", ["Gemini", "Claude", "OpenRouter"], indirect=True)
 def test_uploads_use_configured_provider_and_fail_closed(studio_uploads):
     studio = studio_uploads
     doc_id = upload(studio, "office.md", b"# Office\n\nThe office opens at nine.").json()["id"]

@@ -359,7 +359,8 @@ def test_assessment_rejects_using_request_status_as_a_supported_fact():
 
 
 @pytest.mark.parametrize("repair_succeeds", [True, False])
-def test_rider_partial_repairs_omitted_advertised_insurance(repair_succeeds, capsys):
+@pytest.mark.parametrize("trace_content", [False, True])
+def test_rider_partial_repairs_omitted_advertised_insurance(repair_succeeds, trace_content, capsys):
     fixture = Path(__file__).resolve().parents[1] / "fixtures" / "rider_insurance_chunks.json"
     rows = json.loads(fixture.read_text(encoding="utf-8"))
     question = (
@@ -389,6 +390,7 @@ def test_rider_partial_repairs_omitted_advertised_insurance(repair_succeeds, cap
 
     class Model:
         def ask(self, stage, instruction, schema, data, turn):
+            turn.calls.append({"stage": stage, "attempts": 1, "model": "fixture", "usage": {}})
             if stage == "resolve":
                 assert data["question"] == question
                 value = {"action": "verbatim", "text": ""}
@@ -448,7 +450,8 @@ def test_rider_partial_repairs_omitted_advertised_insurance(repair_succeeds, cap
         observations.append(kwargs)
         return SimpleNamespace(id="fixture", end=lambda: None)
 
-    chat = ChatService(MemoryThreads(), Model(), Search, tracer=SimpleNamespace(start_observation=observe))
+    chat = ChatService(MemoryThreads(), Model(), Search, tracer=SimpleNamespace(start_observation=observe),
+                       trace_content=trace_content)
     result = diagnose_rider_insurance(chat)
     output = capsys.readouterr().out
     assert "PDF page 11: present" in output and "PDF page 12: present" in output
@@ -462,7 +465,18 @@ def test_rider_partial_repairs_omitted_advertised_insurance(repair_succeeds, cap
     assert f"  {facts[0]} [cited PDF pages: [11]]" in repair
     assert f"  covered: [True, {repair_succeeds}]" in repair
     assert (f"  {facts[1]} [cited PDF pages: [12]]" in repair) == repair_succeeds
-    assert observations and all(part not in json.dumps(observations) for part in facts + missing)
+    if trace_content:
+        retrieval = next(observation for observation in observations if observation["name"] == "retrieve")
+        assert {chunk["page"] for chunk in retrieval["output"]} == {11, 12}
+        verified = [observation for observation in observations if observation["name"] == "verify"]
+        assert len(verified) == 2
+        assert verified[0]["input"]["data"]["claims"][0]["sources"][0]["quote"] == onboarding
+        assert verified[0]["output"]["supported"] == [True]
+        assert verified[0]["output"]["covered"] == [True, False]
+        assert observations[0]["output"]["text"] == result.text
+    else:
+        assert observations and all(part not in json.dumps(observations) for part in facts + missing)
+        assert all("input" not in observation and "output" not in observation for observation in observations)
     assert len(generation_calls) == 2
     assert drafts == [facts[:1], facts if repair_succeeds else facts[:1]]
     if not repair_succeeds:

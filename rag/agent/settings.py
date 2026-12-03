@@ -69,6 +69,9 @@ def chat_settings(values, *, persistent):
     return ChatSettings(generate, grade, min(timeout, deadline), deadline, recursion, retries,
                         direct_database(values) if persistent else None)
 
+OPENROUTER_MODEL_ID = re.compile(r"(?:google/gemini-[a-z0-9.-]*flash[a-z0-9.-]*|anthropic/claude-haiku-[a-z0-9.-]+)")
+
+
 def chat_provider_settings(values):
     provider = (values.get("CHAT_PROVIDER") or "gemini").strip().lower()
 
@@ -88,11 +91,20 @@ def chat_provider_settings(values):
 
         return provider, key, model
 
+    if provider == "openrouter":
+        key = (values.get("OPENROUTER_API_KEY") or "").strip()
+        model = (values.get("OPENROUTER_CHAT_MODEL") or "").strip()
+        if not key or not OPENROUTER_MODEL_ID.fullmatch(model):
+            raise config_error(
+                "Set OPENROUTER_API_KEY and OPENROUTER_CHAT_MODEL to an OpenRouter Gemini Flash or Claude Haiku model."
+            )
+        return provider, key, model
+
     if provider != "openai":
         raise ChatError(
             "chat_provider_unconfigured",
             503,
-            "CHAT_PROVIDER must be gemini, openai or anthropic",
+            "CHAT_PROVIDER must be gemini, openai, anthropic or openrouter.",
         )
 
     key = (values.get("OPENAI_API_KEY") or "").strip()

@@ -98,7 +98,7 @@ In the development Langfuse environment, find the `cookr-chat` observation using
 .\.venv\Scripts\python.exe -c "import sys; from rag.agent.service import trace_id_for; print(trace_id_for(sys.argv[1], sys.argv[2]))" $first.request_id $first.thread_id
 ```
 
-Traces record outcomes, stage timings, model IDs, token counts, attempts, the collection, and cited chunk IDs. Observations omit raw prompts, conversation history, uploads, and chunks. Trace export is best effort.
+Traces record outcomes, stage timings, model IDs, token counts, attempts, the collection, and cited chunk IDs. By default, observations omit raw prompts, conversation history, uploads, and chunks. Trace export is best effort.
 
 ## Evaluate and verify
 
@@ -120,3 +120,9 @@ The five-case answer smoke test covers supported, partial, ambiguous, unsupporte
 Run `evals.answers` without flags for the full development evaluation. It checks outcomes and citation provenance in code and uses a separate Gemini call to grade factual correctness and citation support. Exit code `2` indicates a provider or live acceptance failure. See the [evaluation guide](../../evals/README.md) for resumable runs and reports.
 
 Production use requires application identity integration, an approved retention policy, and release evaluation.
+
+### Model input and output in development traces
+
+Set `TRACE_CONTENT=true` in the repository's local `.env` and restart the service. Ask a new question, then open the trace's **Preview** tab. The `retrieve` observation shows the search query and selected chunks with their evidence IDs and source locations. Model observations show stage instructions, inputs, and parsed outputs. OpenRouter observations also show the returned assistant text before validation. In `verify`, compare each claim and quote in the input with the corresponding entry in the output's `supported` list.
+
+This option exports question text, relevant conversation history, retrieved passages, prompts, and answers to the configured development Langfuse project. Use it with documents and questions approved for that project. Omit the setting or set it to `false` to keep traces metadata-only.

@@ -20,6 +20,7 @@ from rag.agent.errors import ChatError, deadline_error
 from rag.agent.gemini import Gemini, service_provider_error
 from rag.agent.graph import Turn, answer
 from rag.agent.openai_chat import OpenAIChat
+from rag.agent.openrouter_chat import OpenRouterChat
 from rag.agent.settings import (
     chat_provider_settings,
     chat_settings,
@@ -45,7 +46,7 @@ from rag.storage.chat import PostgresThreads
 
 def suppress_provider_logs():
     for name in ("dotenv", "google_genai", "google.genai", "qdrant_client", "httpx", "httpx2",
-                 "httpcore", "langfuse", "opentelemetry", "psycopg.pool", "psycopg"):
+                 "httpcore", "openai", "langfuse", "opentelemetry", "psycopg.pool", "psycopg"):
         logging.getLogger(name).setLevel(logging.CRITICAL + 1)
 
 
@@ -55,11 +56,12 @@ def trace_id_for(request_id, thread_id):
 
 class ChatService:
     def __init__(self, threads, model, retriever_factory, *, deadline=30, recursion_limit=16,
-                 collection=None, tracer=None, embedding_model=None, uploads=None):
+                 collection=None, tracer=None, embedding_model=None, uploads=None, trace_content=False):
         self.threads, self.model, self.retriever_factory = threads, model, retriever_factory
         self.deadline, self.recursion_limit = deadline, recursion_limit
         self.collection, self.tracer, self.embedding_model = collection, tracer, embedding_model
         self.uploads = uploads
+        self.trace_content = trace_content
 
     def record(self, turn, result, error, telemetry):
         embedding_attempts = sum(getattr(turn.retriever, "gemini_attempts", {}).values())
@@ -93,11 +95,21 @@ class ChatService:
                 f"cited_chunk_{n}": value for n, value in enumerate(metadata["cited_chunk_ids"], 1)
             })
             trace_id = trace_id_for(turn.request_id, turn.thread_id)
+            root_content = {}
+            if turn.debug_calls is not None:
+                trace_meta["trace_content"] = True
+                root_content["output"] = result.model_dump(mode="json") if result else {"error_code": error}
             root = self.tracer.start_observation(
-                name="cookr-chat", trace_context={"trace_id": trace_id}, metadata=trace_meta,
+                name="cookr-chat", trace_context={"trace_id": trace_id}, metadata=trace_meta, **root_content,
             )
             try:
-                for call in turn.calls:
+                for query, chunks in turn.debug_retrievals:
+                    self.tracer.start_observation(
+                        name="retrieve", as_type="retriever",
+                        trace_context={"trace_id": trace_id, "parent_span_id": root.id},
+                        input={"query": query}, output=chunks,
+                    ).end()
+                for index, call in enumerate(turn.calls):
                     call_meta = {"attempts": call["attempts"], "retries": max(0, call["attempts"] - 1)}
                     for key in ("failover_primary_http_status", "failover_secondary_http_status",
                                 "failover_model", "failover_outcome"):
@@ -116,11 +128,20 @@ class ChatService:
                                     "verification_actual_length", "verification_shape_retry"):
                             if key in call:
                                 call_meta[key] = call[key]
+                    content = {}
+                    if turn.debug_calls is not None:
+                        debug = turn.debug_calls.get(index, {})
+                        content = {key: debug[key] for key in ("input", "output") if key in debug}
+                        if "responses" in debug:
+                            content["output"] = {
+                                "parsed": content.get("output"),
+                                "provider_responses": debug["responses"],
+                            }
                     observation = self.tracer.start_observation(
                         name=call["stage"], as_type="generation",
                         trace_context={"trace_id": trace_id, "parent_span_id": root.id},
                         model=call["model"], usage_details=call["usage"],
-                        metadata=call_meta,
+                        metadata=call_meta, **content,
                     )
                     observation.end()
             finally:
@@ -174,7 +195,8 @@ class ChatService:
 
                 factory = retriever_factory if retriever_factory is not None else self.retriever_factory
                 turn = Turn(self.model, factory(), request_id, thread.id, deadline,
-                            local_diagnostic=local_diagnostic)
+                            local_diagnostic=local_diagnostic,
+                            debug_calls={} if self.trace_content and self.tracer is not None else None)
                 mark("turn_setup")
                 result = answer(request.question, history, turn, self.recursion_limit, combined_answer=combined_answer,
                                 skip_partial_rewrite=skip_partial_rewrite)
@@ -267,6 +289,13 @@ def live_service(*, persistent=True, threads=None, secondary_model=None):
             model = AnthropicChat(
                 client, provider_model, chat.provider_timeout, chat.retries
             )
+        elif provider == "openrouter":
+            client = stack.enter_context(OpenAI(
+                api_key=provider_key,
+                base_url="https://openrouter.ai/api/v1",
+                max_retries=0,
+            ))
+            model = OpenRouterChat(client, provider_model, chat.provider_timeout, chat.retries)
         elif provider == "openai":
             client = stack.enter_context(
                 OpenAI(api_key=provider_key, max_retries=0)
@@ -294,4 +323,5 @@ def live_service(*, persistent=True, threads=None, secondary_model=None):
             tracer=tracer,
             embedding_model=index.contract.embedding_model,
             uploads=UploadIndex(qdrant, gemini, search),
+            trace_content=(values.get("TRACE_CONTENT") or "").strip().lower() == "true",
         )
