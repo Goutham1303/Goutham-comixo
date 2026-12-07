@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cookr-api
+  namespace: cookr-staging
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 240
+  selector:
+    matchLabels: {app: cookr-api}
+  template:
+    metadata:
+      labels: {app: cookr-api}
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 50
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      containers:
+      - name: api
+        image: cookr-api:phase7-rc1
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities: {drop: ["ALL"]}
+        resources:
+          requests: {cpu: "250m", memory: "256Mi"}
+          limits: {memory: "512Mi"}
+        env:
+        - {name: APP_ENV, value: dev}
+        - {name: COOKR_RUN_ID, value: "818db9436fcf042a78aed70ff43dbd748cd300277a443538ddb512d02cef111d"}
+        - {name: COOKR_COLLECTION, value: "dev_docs_v_6854073d83d875f82346606d2a4566b20ec4702ad84ac3c019b0982723869995"}
+        - {name: COOKR_CORPUS_SHA256, value: "36c2ca8a233403724b43a98395a144f417e32c98b8e60ec6dd975845390cf64b"}
+        - name: COOKR_DEV_AUTH_TOKEN
+          valueFrom: {secretKeyRef: {name: cookr-dev-api, key: bearer}}
+        ports: [{containerPort: 8000, name: http}]
+        startupProbe:
+          httpGet: {path: /health/ready, port: http}
+          periodSeconds: 5
+          failureThreshold: 24
+        readinessProbe:
+          httpGet: {path: /health/ready, port: http}
+          periodSeconds: 5
+        livenessProbe:
+          httpGet: {path: /health/live, port: http}
+          periodSeconds: 15
+        volumeMounts:
+        - {name: settings, mountPath: /app/.env, subPath: settings, readOnly: true}
+        - {name: artifacts, mountPath: /app/data/processed/cookr, readOnly: true}
+      volumes:
+      - name: settings
+        secret: {secretName: cookr-dev-api, items: [{key: settings, path: settings}]}
+      - name: artifacts
+        persistentVolumeClaim: {claimName: cookr-artifacts-818db943, readOnly: true}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cookr-api
+  namespace: cookr-staging
+spec:
+  type: ClusterIP
+  selector: {app: cookr-api}
+  ports: [{port: 80, targetPort: http}]

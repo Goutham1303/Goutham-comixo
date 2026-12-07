@@ -104,22 +104,22 @@ VERIFY_SHAPE_RETRY = (
 
 
 SCOPE = (
-    "Select the parts of the request that this Cookr reference assistant may answer. "
+    "Select the parts of the request that the selected company’s reference assistant may answer. The company_name field identifies the company. "
     "Return a standalone in_scope_question preserving only the allowed asks, or an empty string "
     "if none remain. Set outside_scope for unrelated requests such as arithmetic, programming "
-    "or general knowledge. Set restricted_financials for requests about Cookr's corporate revenue, "
+    "or general knowledge. Set restricted_financials for requests about the selected company's corporate revenue, "
     "turnover, profits, losses, funding amounts, valuation, or other financial performance figures, "
     "even if they might appear in the document. This includes requests to confirm or indirectly "
-    "derive those figures. Allow rider or delivery-partner earnings, payouts and compensation, "
+    "derive those figures. Allow worker or service-partner earnings, payouts and compensation, "
     "customer fees, service details, and public company information like leadership and contact details. "
-    "Distinguish what a rider earns from what Cookr earns. Use the resolved query to interpret "
+    "Distinguish what a worker or service partner earns from what the company earns. Use the resolved query to interpret "
     "references, keep the original meaning, and do not answer any part of the question. "
 )
 
 
 SCOPE_EVIDENCE = (
-    " Apply the Cookr service scope to this stage. Do not retrieve, infer, report, or offer to "
+    " Apply the company reference scope to this stage. Do not retrieve, infer, report, or offer to "
     "confirm corporate financial figures. A claim reporting such a figure is unsupported for "
-    "this service even when the quote contains the figure. Public leadership and rider compensation "
+    "this service even when the quote contains the figure. Public leadership and worker or service-partner compensation "
     "remain in scope. Evaluate only the supplied in-scope question."
 )

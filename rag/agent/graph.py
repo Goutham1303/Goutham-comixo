@@ -3,6 +3,7 @@
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cache
 from time import monotonic, perf_counter, time_ns
 from typing import TypedDict
 from uuid import UUID, uuid4
@@ -33,16 +34,21 @@ from rag.indexing.providers import PROVIDER_GUARD
 from rag.retrieval.search import RankedChunk
 
 ABSTAIN = "The Cookr reference does not provide enough verified information to answer this request."
-OUTSIDE_SCOPE = "Requests unrelated to Cookr or its services are outside this assistant’s scope."
-RESTRICTED_FINANCIALS = "Cookr’s corporate financial figures are outside the scope of this service."
-FINANCIAL_TERMS = r"(?:revenues?|turnover|profits?|net income|valuation|funding|financial performance)"
-CORPORATE_FINANCIALS = re.compile(
-    rf"(?:\b(?:Cookr(?:['’]s)?|(?:the )?company(?:['’]s)?|corporate)\s+"
-    rf"(?:(?:annual|yearly|total|gross|net|operating|reported|estimated|company)\s+){{0,3}}{FINANCIAL_TERMS}\b"
-    rf"|\b{FINANCIAL_TERMS}\s+(?:of|for)\s+(?:the\s+)?(?:Cookr|company)\b)",
-    re.IGNORECASE,
-)
+OUTSIDE_SCOPE = "This assistant can help with questions about the selected company and its services."
+RESTRICTED_FINANCIALS = "Corporate financial figures are outside the scope of this service."
 COVERAGE_FAILURE = "All draft claims were supported, but the draft omitted at least one supported assessment fact."
+FINANCIAL_TERMS = r"(?:revenues?|turnover|profits?|net income|valuation|funding|financial performance)"
+
+
+@cache
+def corporate_financials(company_name):
+    company = re.escape(company_name)
+    return re.compile(
+        rf"(?:\b(?:{company}(?:['’]s)?|(?:the )?company(?:['’]s)?|corporate)\s+"
+        rf"(?:(?:annual|yearly|total|gross|net|operating|reported|estimated|company)\s+){{0,3}}{FINANCIAL_TERMS}\b"
+        rf"|\b{FINANCIAL_TERMS}\s+(?:of|for)\s+(?:the\s+)?(?:{company}|company)(?!\w))",
+        re.IGNORECASE,
+    )
 
 
 @dataclass
@@ -60,6 +66,7 @@ class Turn:
     local_diagnostic: dict | None = field(default=None, repr=False)
 
     enforce_scope: bool = False
+    company_name: str | None = None
     debug_calls: dict | None = field(default=None, repr=False)
     debug_retrievals: list = field(default_factory=list, repr=False)
 
@@ -80,7 +87,7 @@ class Turn:
     def ask(self, stage, instruction, schema, data):
         self.guard()
         rules = prompts.UPLOAD_RULES if self.uploaded_document else prompts.RULES
-        if self.enforce_scope and not self.uploaded_document and stage in {
+        if self.scoped_company is not None and stage in {
             "assess", "assess_generate", "rewrite", "generate", "verify"
         }:
             instruction += prompts.SCOPE_EVIDENCE
@@ -109,6 +116,12 @@ class Turn:
     @property
     def uploaded_document(self):
         return getattr(self.retriever, "doc_id", None) is not None
+
+    @property
+    def scoped_company(self):
+        if not self.enforce_scope:
+            return None
+        return self.company_name or (None if self.uploaded_document else "Cookr")
 
     @property
     def minimum_attempt_seconds(self):
@@ -183,13 +196,14 @@ def resolve(state, turn):
 
 
 def scope(state, turn):
-    if not turn.enforce_scope or turn.uploaded_document:
+    company = turn.scoped_company
+    if company is None:
         return {}
     decision = turn.ask("scope", prompts.SCOPE, ScopeDecision, {
-        "question": state["question"], "resolved_query": state["query"],
+        "company_name": company, "question": state["question"], "resolved_query": state["query"],
     })
     question = decision.in_scope_question.strip()
-    if CORPORATE_FINANCIALS.search(question):
+    if corporate_financials(company).search(question):
         # Fail closed if classification left an explicitly restricted ask in the query.
         decision = decision.model_copy(update={"restricted_financials": True, "in_scope_question": ""})
         question = ""
@@ -335,7 +349,7 @@ def rewrite(state, turn):
         if not partial or not recoverable_optional_failure(exc, turn) or not turn.can_finish_partial():
             raise
         return {"rewritten": True, "previous": None}
-    if turn.enforce_scope and not turn.uploaded_document and CORPORATE_FINANCIALS.search(proposed):
+    if turn.scoped_company is not None and corporate_financials(turn.scoped_company).search(proposed):
         return {"rewritten": True, "previous": None}
     previous = state["assessment"], state["evidence"]
     canonical = lambda text: re.findall(r"\w+", text.casefold())
@@ -387,10 +401,10 @@ def validate(state, turn):
             ],
         }
         turn.local_diagnostic.setdefault("drafts", []).append(draft_diagnostic)
-    if turn.enforce_scope and not turn.uploaded_document and any(
-        CORPORATE_FINANCIALS.search(claim.text) for claim in claims
+    if turn.scoped_company is not None and any(
+        corporate_financials(turn.scoped_company).search(claim.text) for claim in claims
     ):
-        return {"valid": False, "validation_error": "Remove claims about Cookr corporate financial figures."}
+        return {"valid": False, "validation_error": "Remove claims about corporate financial figures."}
     for claim in claims:
         for support in claim.sources:
             hit = evidence.get(support.evidence_id)
@@ -486,8 +500,8 @@ def finish(state, turn):
         text = "\n".join(claim.text.strip() for claim in claims)
         if outcome == "partial_answer":
             missing = state["assessment"].missing_details
-            if turn.enforce_scope and not turn.uploaded_document:
-                missing = [detail for detail in missing if not CORPORATE_FINANCIALS.search(detail)]
+            if turn.scoped_company is not None:
+                missing = [detail for detail in missing if not corporate_financials(turn.scoped_company).search(detail)]
             if missing:
                 text += "\n\n" + "\n".join(
                     f"The reference does not specify {detail.rstrip('.')}." for detail in missing

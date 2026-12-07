@@ -128,7 +128,7 @@ function addMessage(role, text, citations = []) {
   if (role === "assistant") {
     const label = document.createElement("span");
     label.className = "message-label";
-    label.textContent = "Cookr";
+    label.textContent = documentInfo?.assistant_label ?? (cloudStudio ? "Assistant" : "Cookr");
     row.append(label);
   }
   row.append(document.createTextNode(text));

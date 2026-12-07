@@ -126,3 +126,14 @@ Production use requires application identity integration, an approved retention 
 Set `TRACE_CONTENT=true` in the repository's local `.env` and restart the service. Ask a new question, then open the trace's **Preview** tab. The `retrieve` observation shows the search query and selected chunks with their evidence IDs and source locations. Model observations show stage instructions, inputs, and parsed outputs. OpenRouter observations also show the returned assistant text before validation. In `verify`, compare each claim and quote in the input with the corresponding entry in the output's `supported` list.
 
 This option exports question text, relevant conversation history, retrieved passages, prompts, and answers to the configured development Langfuse project. Use it with documents and questions approved for that project. Omit the setting or set it to `false` to keep traces metadata-only.
+
+
+### Use a different company document in Cloud Studio
+
+Add an entry to `COOKR_STUDIO_COMPANIES` in the repository's local `.env`. The setting is a JSON object mapping a document's lowercase SHA-256 digest to its company name. Use `Get-FileHash .\company.pdf -Algorithm SHA256` in PowerShell and convert the returned hash to lowercase.
+
+```dotenv
+COOKR_STUDIO_COMPANIES='{"<lowercase-sha256-of-company.pdf>":"Northwind Labs"}'
+```
+
+Restart Studio and upload the exact file. A registered upload uses its configured company name as the assistant label and applies the same scope policy as the pinned Cookr document. A regular upload with no registration uses the generic **Assistant** label and document-only chat. When you edit a registered file, update its digest in the configuration.

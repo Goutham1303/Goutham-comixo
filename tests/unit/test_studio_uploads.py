@@ -1,3 +1,4 @@
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -23,6 +24,9 @@ from rag.retrieval.search import SearchSettings
 from rag.storage.chat import MemoryThreads
 
 HEADERS = {"Origin": "http://localhost", "X-Cookr-Studio": "1"}
+
+
+COMPANY_DOC = b"# Northwind Labs\n\nNorthwind Labs opens at nine.\n\nNorthwind Labs annual revenue is 20 crore."
 
 
 def make_pdf(sentence=None):
@@ -109,6 +113,13 @@ class FakeQdrant:
 def studio_uploads(monkeypatch, request):
     for flag in ("WARM_NEON", "COMBINED_ANSWER", "SKIP_PARTIAL_REWRITE", "SECONDARY_MODEL"):
         monkeypatch.delenv("COOKR_STUDIO_" + flag, raising=False)
+    fixture_mode = getattr(request, "param", "Gemini")
+    if fixture_mode == "Company":
+        monkeypatch.setenv("COOKR_STUDIO_COMPANIES", json.dumps({
+            hashlib.sha256(COMPANY_DOC).hexdigest(): "Northwind Labs",
+        }))
+    else:
+        monkeypatch.delenv("COOKR_STUDIO_COMPANIES", raising=False)
     qdrant = FakeQdrant()
     embeddings, calls, pinned_queries, factory_calls, instructions = [], [], [], [], []
     failure = {}
@@ -122,7 +133,11 @@ def studio_uploads(monkeypatch, request):
     def generate_content(*, contents, **kwargs):
         instructions.append(kwargs.get("system") or kwargs["config"].system_instruction)
         data = json.loads(contents)
-        if "history" in data:
+        if "company_name" in data:
+            calls.append("scope")
+            assert data["company_name"] == "Northwind Labs"
+            result = {"in_scope_question": data["question"], "outside_scope": False, "restricted_financials": False}
+        elif "history" in data:
             calls.append("resolve")
             result = {"action": "verbatim", "text": ""}
         elif "claims" in data:
@@ -167,7 +182,7 @@ def studio_uploads(monkeypatch, request):
         return SimpleNamespace(stop_reason="end_turn", usage=SimpleNamespace(input_tokens=1, output_tokens=1),
                                content=[SimpleNamespace(type="text", text=response.text)])
 
-    text_provider = getattr(request, "param", "Gemini")
+    text_provider = "Gemini" if fixture_mode == "Company" else fixture_mode
     if text_provider == "Claude":
         adapter = AnthropicChat(SimpleNamespace(with_options=lambda **_: SimpleNamespace(
             messages=SimpleNamespace(parse=parse),
@@ -190,7 +205,8 @@ def studio_uploads(monkeypatch, request):
         adapter = Gemini(gemini, "fixture-generate", "fixture-verify", 12, 0)
 
     service = ChatService(threads, adapter,
-                          PinnedRetriever, collection=cloud_demo.DEV_COLLECTION, tracer=object(), uploads=uploads)
+                          PinnedRetriever, collection=cloud_demo.DEV_COLLECTION, tracer=object(), uploads=uploads,
+                          enforce_scope=fixture_mode == "Company")
 
     @contextmanager
     def factory(*, persistent):
@@ -374,3 +390,21 @@ def test_selecting_original_pdf_never_uses_upload_index(studio_uploads):
     assert studio.qdrant.info is None and not studio.embeddings
     assert all(prompt.startswith("You answer questions about the Cookr knowledge-base PDF.")
                for prompt in studio.instructions)
+
+
+@pytest.mark.parametrize("studio_uploads", ["Company"], indirect=True)
+def test_configured_company_upload_uses_its_policy_and_label(studio_uploads):
+    studio = studio_uploads
+    document = upload(studio, "misleading-cookr.md", COMPANY_DOC).json()
+    assert document["assistant_label"] == "Northwind Labs"
+    question = "What is Northwind Labs annual revenue?"
+    before = len(studio.embeddings)
+    response = chat(studio, document["id"], question).json()
+    assert studio.calls == ["scope"]
+    assert len(studio.embeddings) == before
+    assert response["text"] == "Corporate financial figures are outside the scope of this service."
+    assert response["citations"] == []
+    assert excerpts(studio, document["id"], question).json() == {"excerpts": []}
+
+    ordinary = upload(studio, "Northwind Labs.md", b"# Office\n\nThe office opens at nine.").json()
+    assert ordinary["assistant_label"] == "Assistant"

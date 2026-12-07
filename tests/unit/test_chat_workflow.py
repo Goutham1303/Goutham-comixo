@@ -1140,7 +1140,7 @@ def test_cookr_scope_separates_restricted_and_allowed_asks(question, allowed, ou
         assert result.outcome == ("partial_answer" if outside or restricted else "answer")
     assert "Confirm these details with Cookr" not in result.text
     if restricted or allowed == "What is the annual revenue of Cookr?":
-        assert "corporate financial figures are outside" in result.text
+        assert "corporate financial figures are outside" in result.text.lower()
 
 
 def test_cookr_scope_blocks_corporate_financial_claim_even_with_exact_quote():

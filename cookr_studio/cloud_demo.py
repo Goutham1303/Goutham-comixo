@@ -1,6 +1,7 @@
 """Local Studio entry point for the cloud-backed Cookr meeting demo."""
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -33,14 +34,16 @@ from rag.agent.openrouter_chat import OpenRouterChat
 from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError
 from rag.agent.gemini import Gemini
-from rag.agent.graph import CORPORATE_FINANCIALS
+from rag.agent.graph import corporate_financials
 from rag.agent.service import live_service, trace_id_for
 from rag.agent.settings import GEMINI_MODEL_ID
 from rag.indexing.inputs import (
+    ENV_PATH,
     INPUT_ROOT,
     IndexContract,
     IndexingError,
     load_index_input,
+    read_environment,
 )
 from rag.indexing.uploads import UPLOADS_COLLECTION
 from rag.storage.chat import PostgresThreads
@@ -130,10 +133,12 @@ class StudioDocument:
     filename: str
     status: str
     extracted: ExtractedDocument | None = None
+    company_name: str | None = None
 
     def describe(self):
         return {
             "id": str(self.id), "filename": self.filename, "status": self.status,
+            "assistant_label": self.company_name or "Assistant",
             "pages": self.extracted.pages if self.extracted else PDF_PAGES,
             "skipped": self.extracted.skipped if self.extracted else 0,
         }
@@ -143,7 +148,29 @@ class StudioDocument:
         return UPLOADS_COLLECTION if self.extracted else DEV_COLLECTION
 
 
+def company_names_by_digest():
+    key = "COOKR_STUDIO_COMPANIES"
+    raw = os.getenv(key)
+    if raw is None:
+        raw = read_environment(ENV_PATH).get(key)
+    if not raw:
+        return {}
+    try:
+        companies = json.loads(raw)
+        if not isinstance(companies, dict) or any(
+            not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not isinstance(name, str) or not name.strip() or len(name) > 120
+            or not name.isprintable()
+            for digest, name in companies.items()
+        ):
+            raise ValueError
+    except ValueError:
+        raise ValueError(f"{key} must map lowercase SHA-256 hashes to company names.") from None
+    return {digest: name.strip() for digest, name in companies.items()}
+
+
 def create_app(service_factory=live_service) -> FastAPI:
+    companies = company_names_by_digest()
     combined_answer = os.getenv("COOKR_STUDIO_COMBINED_ANSWER") == "1"
     skip_partial_rewrite = os.getenv("COOKR_STUDIO_SKIP_PARTIAL_REWRITE") == "1"
     warm_neon = os.getenv("COOKR_STUDIO_WARM_NEON") == "1"
@@ -226,6 +253,8 @@ def create_app(service_factory=live_service) -> FastAPI:
             .replace("</head>", '<link rel="stylesheet" href="/cloud-studio.css">\n</head>')
             .replace("<body>", '<body data-cloud-studio="true">')
             .replace("Local workspace", "Cloud-backed demo")
+            .replace("<title>Cookr · Document Studio</title>", "<title>Document Studio</title>")
+            .replace("<span>Cookr<small>DOCUMENT STUDIO</small></span>", "<span>Document Studio</span>")
             .replace("Upload PDF", "Upload document")
             .replace("PDF · Up to 12 MB", "PDF or Markdown · Up to 12 MB")
             .replace('accept="application/pdf,.pdf"', 'accept="application/pdf,.pdf,text/markdown,.md"')
@@ -273,7 +302,7 @@ def create_app(service_factory=live_service) -> FastAPI:
             body.extend(chunk)
         digest = hashlib.sha256(body).hexdigest()
         if digest == PDF_SHA256:
-            document = StudioDocument(uuid4(), PDF_NAME, "Ready")
+            document = StudioDocument(uuid4(), PDF_NAME, "Ready", company_name="Cookr")
         else:
             filename = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
             suffix = Path(filename).suffix.lower()
@@ -289,7 +318,7 @@ def create_app(service_factory=live_service) -> FastAPI:
                 extracted = await run_in_threadpool(extract, bytes(body), filename, document_id)
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
-            document = StudioDocument(document_id, filename, "Indexing", extracted)
+            document = StudioDocument(document_id, filename, "Indexing", extracted, company_name=companies.get(digest))
         with app.state.documents_lock:
             existing = app.state.documents.setdefault(document.id, document)
             if existing is document and document.extracted is not None:
@@ -330,6 +359,7 @@ def create_app(service_factory=live_service) -> FastAPI:
             started = perf_counter()
             options = {}
             if document.extracted:
+                options["company_name"] = document.company_name
                 options["retriever_factory"] = lambda: service.uploads.retriever(str(document_id), document.extracted.rows)
             result = service.run(
                 f"cookr-studio:{document_id}", payload, idempotency_key, telemetry=telemetry,
@@ -347,7 +377,7 @@ def create_app(service_factory=live_service) -> FastAPI:
             raise
         except Exception as exc:
             LOG.error("Cloud demo request failed (%s)", type(exc).__name__)
-            raise HTTPException(503, "Cookr cloud chat is unavailable.") from None
+            raise HTTPException(503, "Document chat is unavailable.") from None
         body = result.model_dump(mode="json")
         body["cloud"] = cloud_activity(service, result, telemetry, perf_counter() - started, document.collection)
         return body
@@ -361,8 +391,9 @@ def create_app(service_factory=live_service) -> FastAPI:
             hits = search_excerpts(payload.question, search)
         except IndexingError:
             raise HTTPException(503, "The pinned PDF excerpts are unavailable locally.") from None
-        if not document.extracted:
-            hits = [hit for hit in hits if not CORPORATE_FINANCIALS.search(hit.source_text)]
+        if document.company_name:
+            restricted = corporate_financials(document.company_name)
+            hits = [hit for hit in hits if not restricted.search(hit.source_text)]
         return JSONResponse({"excerpts": [
             {"text": hit.source_text, "page": hit.page, "heading_path": hit.heading_path,
              "source_filename": hit.source_filename}
@@ -376,7 +407,7 @@ def cloud_error(exc, request_id, telemetry, seconds):
     provider = getattr(exc, "provider_diagnostic", None) or {}
     stage = telemetry.get("failed_stage") or provider.get("stage")
     trace_id = getattr(exc, "trace_id", None)
-    detail = f"Cookr chat failed ({exc.code})."
+    detail = f"Document chat failed ({exc.code})."
     if stage:
         detail += f" Stage: {stage}."
     if trace_id:

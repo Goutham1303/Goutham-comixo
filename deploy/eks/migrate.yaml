@@ -1,0 +1,24 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cookr-migrate-phase7
+  namespace: cookr-staging
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      containers:
+      - name: migrate
+        image: cookr-api:phase7-rc1
+        command: ["python", "-c", "from deploy.runtime import require_staging; require_staging(); from rag.storage.__main__ import main; raise SystemExit(main())", "setup"]
+        env: [{name: APP_ENV, value: dev}]
+        resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 512Mi}}
+        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+        volumeMounts: [{name: settings, mountPath: /app/.env, subPath: settings, readOnly: true}]
+      volumes:
+      - name: settings
+        secret: {secretName: cookr-dev-migration, items: [{key: settings, path: settings}]}
