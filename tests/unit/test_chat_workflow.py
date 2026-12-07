@@ -189,7 +189,12 @@ def test_verify_observation_metadata(first):
         expected.append(retry)
         assert len(retrieval.queries) == 1
         assert model.stages == ["assess", "generate", "verify", "verify"]
-    if first in {"coverage", "claim", "missing"}:
+    if first == "coverage":
+        expected[0].update(unsupported_claim_count=0, covers_supported_parts=True,
+                           uncovered_part_count=0, missing_parts_are_requests=True,
+                           coverage_exact_match_corrections=1)
+        assert model.stages == ["assess", "generate", "verify"]
+    if first in {"claim", "missing"}:
         expected[0].update(unsupported_claim_count=int(first == "claim"), covers_supported_parts=first != "coverage",
                            uncovered_part_count=int(first == "coverage"),
                            missing_parts_are_requests=first != "missing")
@@ -257,7 +262,7 @@ def test_graph_outcomes_citation_validation_and_bounds(scenario, outcome, retrie
     else:
         assert result.citations == []
     if scenario == "partial":
-        assert "does not establish holiday hours" in result.text
+        assert "The reference does not specify holiday hours." in result.text
     if scenario in {"bad_id", "bad_quote"}:
         assert model.stages.count("verify") == 0 and model.stages.count("generate") == 2
     if scenario in {"unsupported_claim", "injection"}:
@@ -341,7 +346,7 @@ def test_cookr_027_distinguishes_limit_value_from_whether_it_is_stated(asks_if_l
     body = response.json()
     assert body["outcome"] == ("answer" if asks_if_limit_is_stated else case["expected_outcome"])
     assert body["text"] == (claim if asks_if_limit_is_stated
-                            else f"{claim}\n\nThe document does not establish {missing}. Confirm these details with Cookr.")
+                            else f"{claim}\n\nThe reference does not specify {missing}.")
     citation, = body["citations"]
     assert citation["page"] == 12
     assert citation["doc_id"] == evidence["doc_id"]
@@ -485,9 +490,9 @@ def test_rider_partial_repairs_omitted_advertised_insurance(repair_succeeds, tra
         return
     assert result.outcome == "partial_answer"
     assert facts[1] in result.text
-    assert "The document does not establish " + "; ".join(missing) in result.text
+    assert all(f"The reference does not specify {detail}." in result.text for detail in missing)
     assert all(result.text.count(detail) == 1 for detail in missing)
-    assert result.text.endswith("Confirm these details with Cookr.")
+    assert "Confirm these details" not in result.text
     assert [(c.page, c.chunk_id, c.heading_path) for c in result.citations] == [
         (row["page"], row["chunk_id"], tuple(row["heading_path"])) for row in rows
     ]
@@ -1104,3 +1109,99 @@ def test_focused_report_preserves_redacted_generation_attempts(statuses, tmp_pat
         assert attempt["thinking_level"] == "LOW" and attempt["max_output_tokens"] == 2500
         assert attempt["response_mime_type"] == "application/json"
         assert 10000 <= attempt["timeout_ms"] == config.http_options.timeout <= 12000
+
+
+@pytest.mark.parametrize(("question", "allowed", "outside", "restricted"), [
+    ("What is 4 times 3?", "", True, False),
+    ("What is Cookr's annual revenue?", "", False, True),
+    ("Who is the CEO of Cookr and what is 4 times 3?", "Who is the CEO of Cookr?", True, False),
+    ("What is the annual revenue of Cookr and the average earnings of a rider?",
+     "What are the average earnings of a Cookr rider?", False, True),
+    ("What is the annual revenue of Cookr?", "What is the annual revenue of Cookr?", False, False),
+    ("What is Cookr's annual rider revenue?", "What is Cookr's annual rider revenue?", False, False),
+])
+def test_cookr_scope_separates_restricted_and_allowed_asks(question, allowed, outside, restricted):
+    class ScopeModel(Models):
+        def ask(self, stage, instructions, schema, data, turn):
+            if stage == "scope":
+                return schema(in_scope_question=allowed, outside_scope=outside, restricted_financials=restricted)
+            if stage == "assess":
+                assert data["question"] == allowed
+            return super().ask(stage, instructions, schema, data, turn)
+
+    retrieval = Retrieval()
+    chat = ChatService(MemoryThreads(), ScopeModel(), lambda: retrieval, enforce_scope=True)
+    result = chat.run("owner", ChatRequest(question=question), uuid4())
+    if not allowed or allowed == "What is the annual revenue of Cookr?":
+        assert not retrieval.queries and not result.citations
+        assert result.outcome == "insufficient_evidence"
+    else:
+        assert retrieval.queries == [allowed] and result.citations
+        assert result.outcome == ("partial_answer" if outside or restricted else "answer")
+    assert "Confirm these details with Cookr" not in result.text
+    if restricted or allowed == "What is the annual revenue of Cookr?":
+        assert "corporate financial figures are outside" in result.text
+
+
+def test_cookr_scope_blocks_corporate_financial_claim_even_with_exact_quote():
+    class FinanceRetrieval(Retrieval):
+        def hybrid(self, question, *, fusion):
+            from dataclasses import replace
+            return [replace(hit, source_text=hit.source_text + " Cookr's annual revenue is 20 crore.")
+                    for hit in super().hybrid(question, fusion=fusion)]
+
+    class FinanceModel(Models):
+        def ask(self, stage, instructions, schema, data, turn):
+            if stage == "scope":
+                return schema(in_scope_question=data["question"], outside_scope=False,
+                              restricted_financials=False)
+            if stage == "generate":
+                text = "Cookr's annual revenue is 20 crore."
+                return schema(claims=[{"text": text, "sources": [
+                    {"evidence_id": data["evidence"][0]["id"], "quote": text},
+                ]}])
+            assert stage != "verify"
+            return super().ask(stage, instructions, schema, data, turn)
+
+    chat = ChatService(MemoryThreads(), FinanceModel(), FinanceRetrieval, enforce_scope=True)
+    result = chat.run("owner", ChatRequest(question="Who leads Cookr?"), uuid4())
+    assert result.outcome == "insufficient_evidence"
+    assert "20 crore" not in result.text and not result.citations
+
+
+def test_timed_observations_keep_retrieval_and_repairs_in_execution_order():
+    from time import time_ns
+
+    started = []
+
+    def observe(**kwargs):
+        span = SimpleNamespace(data=kwargs, started=time_ns(), ended=None)
+        span.id = str(len(started))
+        span.update = lambda **data: span.data.update(data)
+        span.end = lambda *, end_time=None: setattr(span, "ended", end_time or time_ns())
+        started.append(span)
+        return span
+
+    class TimedModel(Models):
+        def ask(self, stage, instructions, schema, data, turn):
+            turn.record_call({"stage": stage, "attempts": 1, "model": "fixture", "usage": {}})
+            if stage == "verify" and "verify" not in self.stages:
+                self.stages.append(stage)
+                return schema(supported=[False], covered=[True], missing_parts_are_requests=True)
+            return super().ask(stage, instructions, schema, data, turn)
+
+    chat = ChatService(MemoryThreads(), TimedModel(), Retrieval,
+                       tracer=SimpleNamespace(start_observation=observe), trace_content=True,
+                       timed_traces=True)
+    result = chat.run("owner", ChatRequest(question="Tell me the library hours."), uuid4())
+    assert result.outcome == "answer"
+    root, *children = started
+    assert root.data["output"]["text"] == result.text
+    assert [span.data["name"] for span in children] == [
+        "retrieve", "assess", "generate", "verify", "generate", "verify",
+    ]
+    assert [span.data["metadata"]["execution_order"] for span in children] == list(range(1, 7))
+    assert all(root.started <= span.started <= span.ended <= root.ended for span in children)
+    assert children[0].data["output"][0]["source_text"] == FACT
+    assert children[3].data["output"]["supported"] == [False]
+    assert children[5].data["output"]["supported"] == [True]

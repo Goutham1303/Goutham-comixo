@@ -3,7 +3,7 @@
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, time_ns
 from typing import TypedDict
 from uuid import UUID, uuid4
 
@@ -24,6 +24,7 @@ from rag.agent.contracts import (
     Message,
     Resolution,
     Rewrite,
+    ScopeDecision,
     SupportedFact,
     Verification,
 )
@@ -31,7 +32,16 @@ from rag.agent.errors import ChatError, deadline_error, invalid_model
 from rag.indexing.providers import PROVIDER_GUARD
 from rag.retrieval.search import RankedChunk
 
-ABSTAIN = "I couldn't find enough information in the Cookr document to answer this question."
+ABSTAIN = "The Cookr reference does not provide enough verified information to answer this request."
+OUTSIDE_SCOPE = "Requests unrelated to Cookr or its services are outside this assistant’s scope."
+RESTRICTED_FINANCIALS = "Cookr’s corporate financial figures are outside the scope of this service."
+FINANCIAL_TERMS = r"(?:revenues?|turnover|profits?|net income|valuation|funding|financial performance)"
+CORPORATE_FINANCIALS = re.compile(
+    rf"(?:\b(?:Cookr(?:['’]s)?|(?:the )?company(?:['’]s)?|corporate)\s+"
+    rf"(?:(?:annual|yearly|total|gross|net|operating|reported|estimated|company)\s+){{0,3}}{FINANCIAL_TERMS}\b"
+    rf"|\b{FINANCIAL_TERMS}\s+(?:of|for)\s+(?:the\s+)?(?:Cookr|company)\b)",
+    re.IGNORECASE,
+)
 COVERAGE_FAILURE = "All draft claims were supported, but the draft omitted at least one supported assessment fact."
 
 
@@ -49,8 +59,17 @@ class Turn:
     evidence_nonce: str = field(default_factory=lambda: uuid4().hex[:12])
     local_diagnostic: dict | None = field(default=None, repr=False)
 
+    enforce_scope: bool = False
     debug_calls: dict | None = field(default=None, repr=False)
     debug_retrievals: list = field(default_factory=list, repr=False)
+
+    trace_observations: object = field(default=None, repr=False)
+
+    def record_call(self, metadata):
+        index = len(self.calls)
+        self.calls.append(metadata)
+        if self.trace_observations is not None:
+            self.trace_observations.start_call(index, metadata)
 
     def guard(self):
         remaining = self.deadline - monotonic()
@@ -61,25 +80,31 @@ class Turn:
     def ask(self, stage, instruction, schema, data):
         self.guard()
         rules = prompts.UPLOAD_RULES if self.uploaded_document else prompts.RULES
+        if self.enforce_scope and not self.uploaded_document and stage in {
+            "assess", "assess_generate", "rewrite", "generate", "verify"
+        }:
+            instruction += prompts.SCOPE_EVIDENCE
         instruction = rules + instruction
-        if self.debug_calls is None:
-            return self.model.ask(stage, instruction, schema, data, self)
         first = len(self.calls)
         output = None
         try:
             result = self.model.ask(stage, instruction, schema, data, self)
-            output = result.model_dump(mode="json")
+            if self.debug_calls is not None:
+                output = result.model_dump(mode="json")
             return result
         except ChatError as exc:
             output = {"error_code": exc.code}
             raise
         finally:
-            for index in range(first, len(self.calls)):
-                debug = self.debug_calls.setdefault(index, {})
-                debug["input"] = {"instruction": instruction, "data": data, "schema": schema.__name__}
-                # A failed provider during model failover has its own observation.
-                if index == len(self.calls) - 1:
-                    debug["output"] = output
+            if self.trace_observations is not None:
+                self.trace_observations.finish_call(time_ns())
+            if self.debug_calls is not None:
+                for index in range(first, len(self.calls)):
+                    debug = self.debug_calls.setdefault(index, {})
+                    debug["input"] = {"instruction": instruction, "data": data, "schema": schema.__name__}
+                    # A failed provider during model failover has its own observation.
+                    if index == len(self.calls) - 1:
+                        debug["output"] = output
 
     @property
     def uploaded_document(self):
@@ -127,6 +152,7 @@ class State(TypedDict, total=False):
     uncovered_parts: list[SupportedFact]
     previous: tuple[Assessment, dict[str, RankedChunk]] | None
     skip_reassessment: bool
+    scope: ScopeDecision
     result: ChatResponse
 
 
@@ -154,6 +180,22 @@ def resolve(state, turn):
         if not query:
             raise invalid_model("resolve", "empty resolved question")
     return {"query": query}
+
+
+def scope(state, turn):
+    if not turn.enforce_scope or turn.uploaded_document:
+        return {}
+    decision = turn.ask("scope", prompts.SCOPE, ScopeDecision, {
+        "question": state["question"], "resolved_query": state["query"],
+    })
+    question = decision.in_scope_question.strip()
+    if CORPORATE_FINANCIALS.search(question):
+        # Fail closed if classification left an explicitly restricted ask in the query.
+        decision = decision.model_copy(update={"restricted_financials": True, "in_scope_question": ""})
+        question = ""
+    if not question and not (decision.outside_scope or decision.restricted_financials):
+        raise invalid_model("scope", "no policy decision")
+    return {"scope": decision, "question": question, "query": question}
 
 
 def retrieve(state, turn):
@@ -293,6 +335,8 @@ def rewrite(state, turn):
         if not partial or not recoverable_optional_failure(exc, turn) or not turn.can_finish_partial():
             raise
         return {"rewritten": True, "previous": None}
+    if turn.enforce_scope and not turn.uploaded_document and CORPORATE_FINANCIALS.search(proposed):
+        return {"rewritten": True, "previous": None}
     previous = state["assessment"], state["evidence"]
     canonical = lambda text: re.findall(r"\w+", text.casefold())
     if proposed and canonical(proposed) and canonical(proposed) != canonical(state["query"]):
@@ -343,6 +387,10 @@ def validate(state, turn):
             ],
         }
         turn.local_diagnostic.setdefault("drafts", []).append(draft_diagnostic)
+    if turn.enforce_scope and not turn.uploaded_document and any(
+        CORPORATE_FINANCIALS.search(claim.text) for claim in claims
+    ):
+        return {"valid": False, "validation_error": "Remove claims about Cookr corporate financial figures."}
     for claim in claims:
         for support in claim.sources:
             hit = evidence.get(support.evidence_id)
@@ -382,9 +430,20 @@ def validate(state, turn):
             raise invalid_model("verify", reason)
         data = {**data, "prior_length_mismatches": mismatches}
         instruction += prompts.VERIFY_SHAPE_RETRY
+    # A verified claim with identical text establishes coverage directly.
+    verified_texts = {
+        normalize_whitespace(claim.text)
+        for claim, supported in zip(claims, verdict.supported, strict=True)
+        if supported
+    }
+    covered = [
+        model_covered or normalize_whitespace(fact.statement) in verified_texts
+        for fact, model_covered in zip(supported_facts, verdict.covered, strict=True)
+    ]
     if draft_diagnostic is not None:
-        draft_diagnostic["covered"] = verdict.covered.copy()
-    uncovered_parts = [fact for fact, covered in zip(supported_facts, verdict.covered, strict=True) if not covered]
+        draft_diagnostic["covered"] = covered
+    uncovered_parts = [fact for fact, present in zip(supported_facts, covered, strict=True) if not present]
+    exact_match_corrections = covered.count(True) - verdict.covered.count(True)
     if len(turn.calls) > call_index:
         turn.calls[-1].update(
             unsupported_claim_count=verdict.supported.count(False),
@@ -392,6 +451,8 @@ def validate(state, turn):
             uncovered_part_count=len(uncovered_parts),
             missing_parts_are_requests=verdict.missing_parts_are_requests,
         )
+        if exact_match_corrections:
+            turn.calls[-1]["coverage_exact_match_corrections"] = exact_match_corrections
     claims_supported = all(verdict.supported)
     if claims_supported and verdict.missing_parts_are_requests:
         if not uncovered_parts:
@@ -405,21 +466,34 @@ def validate(state, turn):
 
 def finish(state, turn):
     citations = []
-    if state.get("clarification"):
+    decision = state.get("scope")
+    notices = []
+    if decision and decision.restricted_financials:
+        notices.append(RESTRICTED_FINANCIALS)
+    if decision and decision.outside_scope:
+        notices.append(OUTSIDE_SCOPE)
+    if decision and not state["question"]:
+        outcome, text = "insufficient_evidence", "\n\n".join(notices)
+    elif state.get("clarification"):
         outcome, text = "clarification", state["clarification"]
     elif not state.get("valid"):
         outcome, text = "insufficient_evidence", ABSTAIN
         if turn.uploaded_document:
-            text = "I couldn't find enough information in the selected document to answer this question."
+            text = "The selected document does not provide enough verified information to answer this request."
     else:
         outcome = state["assessment"].outcome
         claims = state["draft"].claims
         text = "\n".join(claim.text.strip() for claim in claims)
         if outcome == "partial_answer":
             missing = state["assessment"].missing_details
-            text += "\n\nThe document does not establish " + "; ".join(missing).rstrip(".") + "."
-            contact = "the document owner" if turn.uploaded_document else "Cookr"
-            text += f" Confirm these details with {contact}."
+            if turn.enforce_scope and not turn.uploaded_document:
+                missing = [detail for detail in missing if not CORPORATE_FINANCIALS.search(detail)]
+            if missing:
+                text += "\n\n" + "\n".join(
+                    f"The reference does not specify {detail.rstrip('.')}." for detail in missing
+                )
+        if notices:
+            outcome = "partial_answer"
         keys = dict.fromkeys(source.evidence_id for claim in claims for source in claim.sources)
         for key in keys:
             hit = state["evidence"][key]
@@ -427,6 +501,8 @@ def finish(state, turn):
                 doc_id=hit.doc_id, source_filename=hit.source_filename, pdf_sha256=hit.pdf_sha256,
                 page=hit.page, heading_path=hit.heading_path, chunk_id=hit.chunk_id,
             ))
+    if notices and state["question"]:
+        text += "\n\n" + "\n\n".join(notices)
     return {"result": ChatResponse(
         request_id=turn.request_id, thread_id=turn.thread_id, outcome=outcome, text=text, citations=citations,
     )}
@@ -463,6 +539,9 @@ def measured(node):
         turn.guard()
         began = perf_counter()
         token = PROVIDER_GUARD.set(turn.guard)
+        trace = turn.trace_observations
+        retrieval = trace.start_retrieval() if trace is not None and node.__name__ == "retrieve" else None
+        debug_count = len(turn.debug_retrievals)
         try:
             result = node(state, turn)
             turn.guard()
@@ -472,16 +551,20 @@ def measured(node):
             raise
         finally:
             PROVIDER_GUARD.reset(token)
+            if retrieval is not None:
+                content = turn.debug_retrievals[debug_count] if len(turn.debug_retrievals) > debug_count else None
+                trace.finish_retrieval(retrieval, content)
             turn.timings.setdefault(node.__name__, []).append(round((perf_counter() - began) * 1000, 2))
     return invoke
 
 
 def build_graph():
     graph = StateGraph(State, context_schema=Turn)
-    for node in (resolve, retrieve, assess, rewrite, generate, assess_generate, validate, finish):
+    for node in (resolve, scope, retrieve, assess, rewrite, generate, assess_generate, validate, finish):
         graph.add_node(node.__name__, measured(node))
     graph.add_edge(START, "resolve")
-    graph.add_conditional_edges("resolve", lambda s: "finish" if s.get("clarification") else "retrieve", ["finish", "retrieve"])
+    graph.add_conditional_edges("resolve", lambda s: "finish" if s.get("clarification") else "scope", ["finish", "scope"])
+    graph.add_conditional_edges("scope", lambda s: "retrieve" if s["question"] else "finish", ["retrieve", "finish"])
     graph.add_conditional_edges("retrieve", after_retrieve, ["assess", "assess_generate", "finish", "generate"])
     graph.add_conditional_edges("assess_generate", lambda s: "validate" if s.get("draft") else "finish",
                                 ["validate", "finish"])

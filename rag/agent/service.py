@@ -4,7 +4,7 @@ import hashlib
 import logging
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-from time import monotonic
+from time import monotonic, time_ns
 
 from anthropic import Anthropic
 from langfuse import Langfuse
@@ -54,14 +54,75 @@ def trace_id_for(request_id, thread_id):
     return hashlib.sha256(f"{thread_id}/{request_id}".encode()).hexdigest()[:32]
 
 
+class TimedObservations:
+    """Start Langfuse spans in execution order and attach final metadata later."""
+
+    def __init__(self, tracer, trace_id):
+        self.tracer = tracer
+        self.context = {"trace_id": trace_id}
+        self.root = self.start("cookr-chat")
+        self.calls = {}
+        self.ends = {}
+        self.active_call = None
+        self.sequence = 0
+        if self.root is not None:
+            self.context["parent_span_id"] = self.root.id
+
+    def start(self, name, **kwargs):
+        try:
+            return self.tracer.start_observation(name=name, trace_context=dict(self.context), **kwargs)
+        except Exception:  # noqa: BLE001 - telemetry must not interrupt chat
+            return None
+
+    @staticmethod
+    def finish(observation, *, end_time=None, **kwargs):
+        try:
+            observation.update(**kwargs)
+        except Exception:  # noqa: BLE001 - always attempt to close the span
+            pass
+        try:
+            observation.end(end_time=end_time)
+        except Exception:  # noqa: BLE001 - telemetry must not interrupt chat
+            pass
+
+    def start_child(self, name, **kwargs):
+        self.sequence += 1
+        if self.root is not None:
+            return self.start(name, metadata={"execution_order": self.sequence}, **kwargs)
+        return None
+
+    def start_call(self, index, metadata):
+        self.finish_call(time_ns())
+        observation = self.start_child(metadata["stage"], as_type="generation", model=metadata["model"])
+        if observation is not None:
+            self.calls[index] = (observation, self.sequence)
+            self.active_call = index
+
+    def finish_call(self, ended):
+        if self.active_call is not None:
+            self.ends[self.active_call] = ended
+            self.active_call = None
+
+    def start_retrieval(self):
+        observation = self.start_child("retrieve", as_type="retriever")
+        return (observation, self.sequence) if observation is not None else None
+
+    def finish_retrieval(self, retrieval, content):
+        observation, sequence = retrieval
+        payload = {"input": {"query": content[0]}, "output": content[1]} if content is not None else {}
+        self.finish(observation, metadata={"execution_order": sequence}, **payload)
+
+
 class ChatService:
     def __init__(self, threads, model, retriever_factory, *, deadline=30, recursion_limit=16,
-                 collection=None, tracer=None, embedding_model=None, uploads=None, trace_content=False):
+                 collection=None, tracer=None, embedding_model=None, uploads=None, trace_content=False, enforce_scope=False, timed_traces=False):
         self.threads, self.model, self.retriever_factory = threads, model, retriever_factory
         self.deadline, self.recursion_limit = deadline, recursion_limit
         self.collection, self.tracer, self.embedding_model = collection, tracer, embedding_model
         self.uploads = uploads
         self.trace_content = trace_content
+        self.enforce_scope = enforce_scope
+        self.timed_traces = timed_traces
 
     def record(self, turn, result, error, telemetry):
         embedding_attempts = sum(getattr(turn.retriever, "gemini_attempts", {}).values())
@@ -86,6 +147,7 @@ class ChatService:
             telemetry.update(metadata)
         if self.tracer is None:
             return
+        finished_at = time_ns()
         try:
             # Keep individual metadata values below the SDK's size limit.
             trace_meta = {key: value for key, value in metadata.items()
@@ -99,16 +161,23 @@ class ChatService:
             if turn.debug_calls is not None:
                 trace_meta["trace_content"] = True
                 root_content["output"] = result.model_dump(mode="json") if result else {"error_code": error}
-            root = self.tracer.start_observation(
-                name="cookr-chat", trace_context={"trace_id": trace_id}, metadata=trace_meta, **root_content,
-            )
+            trace = turn.trace_observations
+            if trace is not None:
+                root = trace.root
+                if root is None:
+                    return
+            else:
+                root = self.tracer.start_observation(
+                    name="cookr-chat", trace_context={"trace_id": trace_id}, metadata=trace_meta, **root_content,
+                )
             try:
-                for query, chunks in turn.debug_retrievals:
-                    self.tracer.start_observation(
-                        name="retrieve", as_type="retriever",
-                        trace_context={"trace_id": trace_id, "parent_span_id": root.id},
-                        input={"query": query}, output=chunks,
-                    ).end()
+                if trace is None:
+                    for query, chunks in turn.debug_retrievals:
+                        self.tracer.start_observation(
+                            name="retrieve", as_type="retriever",
+                            trace_context={"trace_id": trace_id, "parent_span_id": root.id},
+                            input={"query": query}, output=chunks,
+                        ).end()
                 for index, call in enumerate(turn.calls):
                     call_meta = {"attempts": call["attempts"], "retries": max(0, call["attempts"] - 1)}
                     for key in ("failover_primary_http_status", "failover_secondary_http_status",
@@ -123,7 +192,7 @@ class ChatService:
                         call_meta["assessment_fallback_reason"] = call["assessment_fallback_reason"]
                     if call["stage"] == "verify":
                         for key in ("unsupported_claim_count", "covers_supported_parts", "missing_parts_are_requests",
-                                    "uncovered_part_count",
+                                    "uncovered_part_count", "coverage_exact_match_corrections",
                                     "verification_length_field", "verification_expected_length",
                                     "verification_actual_length", "verification_shape_retry"):
                             if key in call:
@@ -137,15 +206,26 @@ class ChatService:
                                 "parsed": content.get("output"),
                                 "provider_responses": debug["responses"],
                             }
-                    observation = self.tracer.start_observation(
-                        name=call["stage"], as_type="generation",
-                        trace_context={"trace_id": trace_id, "parent_span_id": root.id},
-                        model=call["model"], usage_details=call["usage"],
-                        metadata=call_meta, **content,
-                    )
-                    observation.end()
+                    if trace is not None:
+                        started = trace.calls.get(index)
+                        if started is not None:
+                            observation, sequence = started
+                            call_meta["execution_order"] = sequence
+                            trace.finish(observation, end_time=trace.ends.get(index),
+                                         metadata=call_meta, usage_details=call["usage"], **content)
+                    else:
+                        observation = self.tracer.start_observation(
+                            name=call["stage"], as_type="generation",
+                            trace_context={"trace_id": trace_id, "parent_span_id": root.id},
+                            model=call["model"], usage_details=call["usage"],
+                            metadata=call_meta, **content,
+                        )
+                        observation.end()
             finally:
-                root.end()
+                if trace is not None:
+                    trace.finish(root, end_time=finished_at, metadata=trace_meta, **root_content)
+                else:
+                    root.end()
         except Exception:  # noqa: BLE001 - an exporter failure cannot replace the answer
             return
 
@@ -195,8 +275,12 @@ class ChatService:
 
                 factory = retriever_factory if retriever_factory is not None else self.retriever_factory
                 turn = Turn(self.model, factory(), request_id, thread.id, deadline,
-                            local_diagnostic=local_diagnostic,
+                            local_diagnostic=local_diagnostic, enforce_scope=self.enforce_scope,
                             debug_calls={} if self.trace_content and self.tracer is not None else None)
+                if self.timed_traces and self.tracer is not None:
+                    turn.trace_observations = TimedObservations(
+                        self.tracer, trace_id_for(request_id, thread.id),
+                    )
                 mark("turn_setup")
                 result = answer(request.question, history, turn, self.recursion_limit, combined_answer=combined_answer,
                                 skip_partial_rewrite=skip_partial_rewrite)
@@ -323,5 +407,7 @@ def live_service(*, persistent=True, threads=None, secondary_model=None):
             tracer=tracer,
             embedding_model=index.contract.embedding_model,
             uploads=UploadIndex(qdrant, gemini, search),
+            enforce_scope=True,
+            timed_traces=True,
             trace_content=(values.get("TRACE_CONTENT") or "").strip().lower() == "true",
         )

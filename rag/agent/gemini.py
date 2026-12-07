@@ -152,7 +152,7 @@ class Gemini:
 
     def _ask_model(self, model, stage, instruction, schema, data, turn, retries, stop_on=()):
         metadata = {"stage": stage, "model": model, "attempts": 0, "usage": {}}
-        turn.calls.append(metadata)
+        turn.record_call(metadata)
 
         contents = json.dumps(data, ensure_ascii=False)
         response_schema = provider_schema(schema)

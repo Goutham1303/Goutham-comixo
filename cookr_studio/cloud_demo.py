@@ -33,6 +33,7 @@ from rag.agent.openrouter_chat import OpenRouterChat
 from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError
 from rag.agent.gemini import Gemini
+from rag.agent.graph import CORPORATE_FINANCIALS
 from rag.agent.service import live_service, trace_id_for
 from rag.agent.settings import GEMINI_MODEL_ID
 from rag.indexing.inputs import (
@@ -360,6 +361,8 @@ def create_app(service_factory=live_service) -> FastAPI:
             hits = search_excerpts(payload.question, search)
         except IndexingError:
             raise HTTPException(503, "The pinned PDF excerpts are unavailable locally.") from None
+        if not document.extracted:
+            hits = [hit for hit in hits if not CORPORATE_FINANCIALS.search(hit.source_text)]
         return JSONResponse({"excerpts": [
             {"text": hit.source_text, "page": hit.page, "heading_path": hit.heading_path,
              "source_filename": hit.source_filename}

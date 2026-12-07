@@ -18,7 +18,7 @@ class OpenAIChat:
     def ask(self, stage, instruction, schema, data, turn):
         model = self.generation
         metadata = {"stage": stage, "model": model, "attempts": 0, "usage": {}}
-        turn.calls.append(metadata)
+        turn.record_call(metadata)
 
         for attempt in range(self.retries + 1):
             turn.guard()

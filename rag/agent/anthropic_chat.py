@@ -37,7 +37,7 @@ class AnthropicChat:
             "usage": {},
             "diagnostic": diagnostic,
         }
-        turn.calls.append(metadata)
+        turn.record_call(metadata)
 
         def request():
             timeout = min(self.timeout, turn.guard())

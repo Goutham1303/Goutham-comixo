@@ -50,6 +50,12 @@ class Resolution(StrictModel):
     text: str = Field(max_length=2000)
 
 
+class ScopeDecision(StrictModel):
+    in_scope_question: str = Field(max_length=2000)
+    outside_scope: bool
+    restricted_financials: bool
+
+
 class Rewrite(StrictModel):
     query: str = Field(max_length=2000)
 

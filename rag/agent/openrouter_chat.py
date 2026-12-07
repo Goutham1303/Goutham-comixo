@@ -34,7 +34,7 @@ class OpenRouterChat:
             "stage": stage, "model": model, "attempts": 0, "usage": {}, "diagnostic": diagnostic,
         }
         call_index = len(turn.calls)
-        turn.calls.append(metadata)
+        turn.record_call(metadata)
 
         def request():
             timeout = min(self.timeout, turn.guard())

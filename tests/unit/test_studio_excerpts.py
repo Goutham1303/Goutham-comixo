@@ -270,7 +270,7 @@ def test_combined_studio_cross_page_partial_has_no_rewrite(studio):
     assert response.status_code == 200
     body = response.json()
     assert body["outcome"] == "partial_answer" and CLAIM in body["text"]
-    assert "when insurance starts; the coverage limit" in body["text"]
+    assert "The reference does not specify when insurance starts." in body["text"]
     assert [citation["page"] for citation in body["citations"]] == [11, 12]
     assert calls == ["assess_generate", "verify"] and retrieved == [RIDER_PARTIAL]
 
@@ -282,7 +282,7 @@ def test_baseline_skip_partial_rewrite_keeps_rider_verification(studio, capsys):
     assert response.status_code == 200
     result = response.json()
     assert result["outcome"] == "partial_answer" and CLAIM in result["text"]
-    assert "does not establish when insurance starts; the coverage limit" in result["text"]
+    assert "The reference does not specify when insurance starts.\nThe reference does not specify the coverage limit." in result["text"]
     assert [citation["page"] for citation in result["citations"]] == [11, 12]
     assert calls == ["assess", "generate", "verify"] and retrieved == [RIDER_PARTIAL]
     output = capsys.readouterr().out

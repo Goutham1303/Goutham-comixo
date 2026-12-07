@@ -61,6 +61,10 @@ GENERATE = (
     "Lead with the direct supported answer and explicitly state every statement in supported_facts, even if "
     "details of that fact are missing. Avoid unsupported details, omit markdown and citation markers from "
     "claim text. Use missing_details only as context for what remains unresolved. The application will state them separately."
+    "Choose quotes that support every material detail of the claim on their own, including sequence, "
+    "timing, amounts, and conditions. For an ordinal claim such as 'the third step', quote the "
+    "ordered list or the sentence showing that position. Include preceding context if it identifies "
+    "the policy or subject. "
 )
 
 ASSESS_GENERATE = (
@@ -96,4 +100,26 @@ VERIFY_SHAPE_RETRY = (
     " Your previous verdict had the wrong list counts. For each field in prior_length_mismatches, "
     "actual is the count you returned and expected is the required count. Verify the same draft again "
     "and return a full verdict with the exact expected_lengths for both lists."
+)
+
+
+SCOPE = (
+    "Select the parts of the request that this Cookr reference assistant may answer. "
+    "Return a standalone in_scope_question preserving only the allowed asks, or an empty string "
+    "if none remain. Set outside_scope for unrelated requests such as arithmetic, programming "
+    "or general knowledge. Set restricted_financials for requests about Cookr's corporate revenue, "
+    "turnover, profits, losses, funding amounts, valuation, or other financial performance figures, "
+    "even if they might appear in the document. This includes requests to confirm or indirectly "
+    "derive those figures. Allow rider or delivery-partner earnings, payouts and compensation, "
+    "customer fees, service details, and public company information like leadership and contact details. "
+    "Distinguish what a rider earns from what Cookr earns. Use the resolved query to interpret "
+    "references, keep the original meaning, and do not answer any part of the question. "
+)
+
+
+SCOPE_EVIDENCE = (
+    " Apply the Cookr service scope to this stage. Do not retrieve, infer, report, or offer to "
+    "confirm corporate financial figures. A claim reporting such a figure is unsupported for "
+    "this service even when the quote contains the figure. Public leadership and rider compensation "
+    "remain in scope. Evaluate only the supplied in-scope question."
 )
