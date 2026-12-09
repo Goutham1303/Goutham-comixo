@@ -10,6 +10,8 @@ from rag.agent.errors import ChatError, invalid_model
 from rag.agent.gemini import provider_schema, service_provider_error
 from rag.indexing.providers import ProviderError, provider_call, provider_failure
 
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/"
+
 
 class OpenRouterChat:
     def __init__(self, client, model, timeout, retries):
@@ -36,6 +38,20 @@ class OpenRouterChat:
         call_index = len(turn.calls)
         turn.record_call(metadata)
 
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": contents},
+            ],
+            "max_tokens": 2500,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": schema.__name__, "schema": shape, "strict": True},
+            },
+            "provider": {"require_parameters": True},
+        }
+
         def request():
             timeout = min(self.timeout, turn.guard())
             number = len(attempts) + 1
@@ -45,36 +61,31 @@ class OpenRouterChat:
             started = monotonic()
             status = "ok"
             try:
-                response = self.client.with_options(timeout=timeout).chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": instruction},
-                        {"role": "user", "content": contents},
-                    ],
-                    max_tokens=2500,
-                    response_format={
-                        "type": "json_schema",
-                        "json_schema": {"name": schema.__name__, "schema": shape, "strict": True},
-                    },
-                    extra_body={"provider": {"require_parameters": True}},
-                )
-                if response.usage is not None:
+                response = self.client.post("chat/completions", json=payload, timeout=timeout)
+                response.raise_for_status()
+                try:
+                    body = response.json()
+                    choice = body["choices"][0]
+                    finish_reason = choice["finish_reason"]
+                    content = choice["message"].get("content")
+                except (AttributeError, ValueError, IndexError, KeyError, TypeError):
+                    raise invalid_model(stage, "OpenRouter returned no complete response") from None
+
+                usage = body.get("usage")
+                if isinstance(usage, dict):
                     metadata["usage"] = {
-                        "input": response.usage.prompt_tokens,
-                        "output": response.usage.completion_tokens,
-                        "total": response.usage.total_tokens,
+                        key: count for key, field in (
+                            ("input", "prompt_tokens"), ("output", "completion_tokens"), ("total", "total_tokens"),
+                        ) if type(count := usage.get(field)) is int and count >= 0
                     }
                 if turn.debug_calls is not None:
-                    choice = response.choices[0] if response.choices else None
                     turn.debug_calls.setdefault(call_index, {}).setdefault("responses", []).append({
-                        "attempt": number,
-                        "model": response.model,
-                        "finish_reason": choice.finish_reason if choice else None,
-                        "text": choice.message.content if choice else None,
+                        "attempt": number, "model": body.get("model"),
+                        "finish_reason": finish_reason, "text": content,
                     })
-                if not response.choices or response.choices[0].finish_reason != "stop":
+                if finish_reason != "stop" or not isinstance(content, str) or not content:
                     raise invalid_model(stage, "OpenRouter returned no complete response")
-                return schema.model_validate_json(response.choices[0].message.content or "", strict=True)
+                return schema.model_validate_json(content, strict=True)
             except ValidationError:
                 status = "invalid structured response"
                 raise invalid_model(stage, "OpenRouter output failed Cookr schema validation") from None

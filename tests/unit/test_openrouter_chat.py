@@ -4,11 +4,11 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from openai import OpenAI
 
 from rag.agent.contracts import Rewrite
+from rag.agent.errors import ChatError
 from rag.agent.graph import Turn
-from rag.agent.openrouter_chat import OpenRouterChat
+from rag.agent.openrouter_chat import OPENROUTER_BASE_URL, OpenRouterChat
 from rag.agent.settings import chat_provider_settings
 
 
@@ -37,8 +37,8 @@ def test_openrouter_request_retries_and_logs_safe_status(model, monkeypatch, cap
                          "message": {"role": "assistant", "content": '{"query":"fixture rewrite"}'}}],
         })
 
-    with OpenAI(api_key=key, base_url="https://openrouter.ai/api/v1", max_retries=0,
-                http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
+    with httpx.Client(base_url=OPENROUTER_BASE_URL, headers={"Authorization": f"Bearer {key}"},
+                      transport=httpx.MockTransport(respond)) as client:
         adapter = OpenRouterChat(client, configured_model, 12, 1)
         turn = Turn(adapter, None, uuid4(), uuid4(), monotonic() + 30, debug_calls={})
         result = turn.ask("rewrite", "Rewrite the query", Rewrite, {"question": "PRIVATE_PROMPT"})
@@ -54,3 +54,18 @@ def test_openrouter_request_retries_and_logs_safe_status(model, monkeypatch, cap
     assert f"[OpenRouter timing] rewrite / {model} / attempt 1" in output and "HTTP 429" in output
     assert f"[OpenRouter timing] rewrite / {model} / attempt 2" in output and " / ok" in output
     assert all(secret not in output for secret in ("fixture-key", "PRIVATE_PROMPT", "PRIVATE_PROVIDER_ERROR"))
+
+
+@pytest.mark.parametrize("body", [
+    {"error": {"message": "PRIVATE_PROVIDER_ERROR"}},
+    {"choices": [{"finish_reason": "stop", "message": {"content": {"query": "not text"}}}]},
+])
+def test_openrouter_rejects_incomplete_payloads_without_exposing_provider_messages(body, capsys):
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=body))
+    with httpx.Client(base_url=OPENROUTER_BASE_URL, transport=transport) as client:
+        adapter = OpenRouterChat(client, "google/gemini-3.8-flash", 12, 0)
+        turn = Turn(adapter, None, uuid4(), uuid4(), monotonic() + 30)
+        with pytest.raises(ChatError) as error:
+            turn.ask("rewrite", "Rewrite the query", Rewrite, {"question": "Fixture"})
+    assert error.value.code == "invalid_model_response"
+    assert "PRIVATE_PROVIDER_ERROR" not in str(error.value) + capsys.readouterr().out

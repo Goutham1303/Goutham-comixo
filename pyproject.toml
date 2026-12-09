@@ -7,18 +7,16 @@ dependencies = [
   "uvicorn",
   "google-genai",
   "qdrant-client",
-  "voyageai",
+  "httpx",
   "langgraph",
   "langgraph-checkpoint-postgres",
   "psycopg[binary,pool]",
   "langfuse",
-  "pydantic-settings",
-  "openai>=3.57.0",
-  "anthropic>=2.14.0",
+  "pydantic",
+  "python-dotenv",
 ]
 
 [project.optional-dependencies]
 index = ["pymupdf4llm", "bpe-openai"]
 eval = ["PyMuPDF"]
-backup = ["pinecone"]
-dev = ["pytest", "httpx", "ruff", "python-dotenv"]
+dev = ["pytest", "pyyaml", "ruff"]

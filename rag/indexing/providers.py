@@ -8,12 +8,8 @@ from email.utils import parsedate_to_datetime
 from time import sleep
 
 import httpx
-from anthropic import APIConnectionError, APIStatusError, APITimeoutError
 from google import genai
 from google.genai import errors, types
-from openai import APIConnectionError as OpenAIConnectionError
-from openai import APIStatusError as OpenAIStatusError
-from openai import APITimeoutError as OpenAITimeoutError
 from qdrant_client import QdrantClient
 from qdrant_client.common.client_exceptions import ResourceExhaustedResponse
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
@@ -39,15 +35,15 @@ def provider_failure(exc):
         exc = exc.source
     status = (
         exc.code if isinstance(exc, errors.APIError)
-        else exc.status_code if isinstance(exc, (UnexpectedResponse, APIStatusError, OpenAIStatusError))
+        else exc.status_code if isinstance(exc, UnexpectedResponse)
         else exc.response.status_code if isinstance(exc, httpx.HTTPStatusError)
         else None
     )
     if type(status) is int and 100 <= status <= 599:
         return f"HTTP {status}", status in TRANSIENT_STATUS
-    if isinstance(exc, (httpx.TimeoutException, TimeoutError, APITimeoutError, OpenAITimeoutError)):
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         return "request timed out", True
-    if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError, ConnectionError, APIConnectionError, OpenAIConnectionError)):
+    if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError, ConnectionError)):
         return "network connection failed", True
     # google-genai can use httpx2 in place of httpx.
     if type(exc).__module__.startswith(("httpx2.", "httpcore.")) and any(

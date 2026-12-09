@@ -11,7 +11,6 @@ from rag.indexing.inputs import ENV_PATH, read_environment
 
 GEMINI_MODEL_ID = re.compile(r"gemini-[A-Za-z0-9.-]{1,80}")
 OPENROUTER_MODEL_ID = re.compile(r"(?:google/gemini-[a-z0-9.-]*flash[a-z0-9.-]*|anthropic/claude-haiku-[a-z0-9.-]+)")
-CHAT_PROVIDERS = {"openai", "anthropic", "openrouter"}
 
 
 def config_error(detail):
@@ -75,22 +74,15 @@ def chat_provider_settings(values):
     provider = (values.get("CHAT_PROVIDER") or "gemini").strip().lower()
     if provider == "gemini":
         return provider, None, None
-    if provider not in CHAT_PROVIDERS:
-        raise ChatError(
-            "chat_provider_unconfigured", 503,
-            "CHAT_PROVIDER must be gemini, openai, anthropic or openrouter.",
-        )
+    if provider != "openrouter":
+        raise ChatError("chat_provider_unconfigured", 503, "CHAT_PROVIDER must be gemini or openrouter.")
 
-    api_key_setting = f"{provider.upper()}_API_KEY"
-    model_setting = f"{provider.upper()}_CHAT_MODEL"
-    api_key = (values.get(api_key_setting) or "").strip()
-    model_id = (values.get(model_setting) or "").strip()
-    if provider == "openrouter" and (not api_key or not OPENROUTER_MODEL_ID.fullmatch(model_id)):
+    api_key = (values.get("OPENROUTER_API_KEY") or "").strip()
+    model_id = (values.get("OPENROUTER_CHAT_MODEL") or "").strip()
+    if not api_key or not OPENROUTER_MODEL_ID.fullmatch(model_id):
         raise config_error(
             "Set OPENROUTER_API_KEY and OPENROUTER_CHAT_MODEL to an OpenRouter Gemini Flash or Claude Haiku model."
         )
-    if not api_key or not model_id:
-        raise ChatError("chat_provider_unconfigured", 503, f"Configure {api_key_setting} and {model_setting}.")
     return provider, api_key, model_id
 
 

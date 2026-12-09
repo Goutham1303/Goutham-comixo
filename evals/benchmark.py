@@ -169,7 +169,7 @@ def bench_description(plan, settings, dataset_hash, cases, fusions):
         "case_count": len(cases), "evidence_annotations": sum(len(case["evidence"]) for case in cases),
         "follow_up_cases": [case["id"] for case in cases if "follow_up" in case["tags"]],
         "settings": settings.describe(), "fusion_methods": list(fusions),
-        "packages": {name: version(name) for name in ("qdrant-client", "google-genai", "voyageai")},
+        "packages": {name: version(name) for name in ("qdrant-client", "google-genai", "httpx")},
     }
 
 

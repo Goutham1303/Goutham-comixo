@@ -6,6 +6,7 @@ from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
@@ -15,7 +16,6 @@ from qdrant_client import models
 from cookr_studio import cloud_demo
 from cookr_studio.search import DocumentSearch
 from evals.validate import CORPUS_DIR
-from rag.agent.anthropic_chat import AnthropicChat
 from rag.agent.gemini import Gemini
 from rag.agent.openrouter_chat import OpenRouterChat
 from rag.agent.service import ChatService
@@ -183,30 +183,19 @@ def studio_uploads(monkeypatch, request):
                 "source_text": "Cookr names Praba as CEO.", "chunk_text": "Cookr names Praba as CEO.",
             }]).hybrid(question, fusion=fusion)
 
-    def parse(**kwargs):
-        response = generate_content(contents=kwargs["messages"][0]["content"], system=kwargs["system"])
-        return SimpleNamespace(stop_reason="end_turn", usage=SimpleNamespace(input_tokens=1, output_tokens=1),
-                               content=[SimpleNamespace(type="text", text=response.text)])
-
-    text_provider = "Gemini" if fixture_mode == "Company" else fixture_mode
-    if text_provider == "Claude":
-        adapter = AnthropicChat(SimpleNamespace(with_options=lambda **_: SimpleNamespace(
-            messages=SimpleNamespace(parse=parse),
-        )), "fixture-claude", 12, 0)
-    elif text_provider == "OpenRouter":
-        def complete(**kwargs):
-            assert kwargs["extra_body"] == {"provider": {"require_parameters": True}}
-            assert kwargs["response_format"]["json_schema"]["strict"]
-            system, user = kwargs["messages"]
+    text_provider = "OpenRouter" if fixture_mode.startswith("OpenRouter") else "Gemini"
+    if text_provider == "OpenRouter":
+        def complete(path, *, json, timeout):
+            assert path == "chat/completions" and 0 < timeout <= 12
+            assert json["provider"] == {"require_parameters": True}
+            assert json["response_format"]["json_schema"]["strict"]
+            system, user = json["messages"]
             response = generate_content(contents=user["content"], system=system["content"])
-            return SimpleNamespace(usage=None, choices=[
-                SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=response.text)),
-            ])
+            return httpx.Response(200, request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
+                                  json={"choices": [{"finish_reason": "stop", "message": {"content": response.text}}]})
 
-        client = SimpleNamespace(with_options=lambda **_: SimpleNamespace(
-            chat=SimpleNamespace(completions=SimpleNamespace(create=complete)),
-        ))
-        adapter = OpenRouterChat(client, "google/gemini-3.8-flash", 12, 0)
+        model = "anthropic/claude-haiku-4.5" if fixture_mode == "OpenRouter Claude" else "google/gemini-3.8-flash"
+        adapter = OpenRouterChat(SimpleNamespace(post=complete), model, 12, 0)
     else:
         adapter = Gemini(gemini, "fixture-generate", "fixture-verify", 12, 0)
 
@@ -320,7 +309,7 @@ def test_upload_size_limit_prevents_indexing(studio_uploads, monkeypatch):
     assert response.status_code == 413 and not studio_uploads.factory_calls
 
 
-@pytest.mark.parametrize("studio_uploads", ["Gemini", "Claude", "OpenRouter"], indirect=True)
+@pytest.mark.parametrize("studio_uploads", ["Gemini", "OpenRouter Claude", "OpenRouter Gemini"], indirect=True)
 def test_uploads_use_configured_provider_and_fail_closed(studio_uploads):
     studio = studio_uploads
     doc_id = upload(studio, "office.md", b"# Office\n\nThe office opens at nine.").json()["id"]

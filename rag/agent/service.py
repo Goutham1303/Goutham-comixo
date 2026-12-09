@@ -6,21 +6,18 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from time import monotonic, time_ns
 
-from anthropic import Anthropic
+import httpx
 from langfuse import Langfuse
 from langgraph.errors import GraphRecursionError
-from openai import OpenAI
 from psycopg import Error
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from evals.validate import MANIFEST_PATH
-from rag.agent.anthropic_chat import AnthropicChat
 from rag.agent.errors import ChatError, deadline_error
 from rag.agent.gemini import Gemini, service_provider_error
 from rag.agent.graph import Turn, answer
-from rag.agent.openai_chat import OpenAIChat
-from rag.agent.openrouter_chat import OpenRouterChat
+from rag.agent.openrouter_chat import OPENROUTER_BASE_URL, OpenRouterChat
 from rag.agent.settings import (
     chat_provider_settings,
     chat_settings,
@@ -46,7 +43,7 @@ from rag.storage.chat import PostgresThreads
 
 def suppress_provider_logs():
     for name in ("dotenv", "google_genai", "google.genai", "qdrant_client", "httpx", "httpx2",
-                 "httpcore", "openai", "anthropic", "langfuse", "opentelemetry", "psycopg.pool", "psycopg"):
+                 "httpcore", "langfuse", "opentelemetry", "psycopg.pool", "psycopg"):
         logging.getLogger(name).setLevel(logging.CRITICAL + 1)
 
 
@@ -344,27 +341,13 @@ def live_service(*, persistent=True, threads=None, secondary_model=None):
                 stack.callback(tracer.shutdown)
             except Exception:  # noqa: BLE001 - tracing is optional to answer delivery
                 tracer = None
-        if provider == "anthropic":
-            client = stack.enter_context(
-                Anthropic(api_key=provider_api_key, max_retries=0)
-            )
-            model = AnthropicChat(
-                client, provider_model_id, chat.provider_timeout, chat.retries
-            )
-        elif provider == "openrouter":
-            client = stack.enter_context(OpenAI(
-                api_key=provider_api_key,
-                base_url="https://openrouter.ai/api/v1",
-                max_retries=0,
+        if provider == "openrouter":
+            client = stack.enter_context(httpx.Client(
+                base_url=OPENROUTER_BASE_URL,
+                headers={"Authorization": f"Bearer {provider_api_key}"},
+                follow_redirects=False,
             ))
             model = OpenRouterChat(client, provider_model_id, chat.provider_timeout, chat.retries)
-        elif provider == "openai":
-            client = stack.enter_context(
-                OpenAI(api_key=provider_api_key, max_retries=0)
-            )
-            model = OpenAIChat(
-                client, provider_model_id, chat.provider_timeout, chat.retries
-            )
         else:
             model = Gemini(
                 gemini,
