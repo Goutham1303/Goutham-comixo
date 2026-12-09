@@ -73,7 +73,7 @@ Studio is intended for local development. The separate authenticated API has its
 The provider smoke test makes live calls and requires credentials for its configured services:
 
 ```powershell
-.\.venv\Scripts\python.exe .\tests\integration\provider_smoke.py
+.\.venv\Scripts\python.exe -m tests.integration.provider_smoke
 ```
 
 With Studio running and the pinned Cookr index configured, run the end-to-end check from a second terminal:

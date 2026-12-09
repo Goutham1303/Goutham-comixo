@@ -46,7 +46,7 @@ from rag.storage.chat import PostgresThreads
 
 def suppress_provider_logs():
     for name in ("dotenv", "google_genai", "google.genai", "qdrant_client", "httpx", "httpx2",
-                 "httpcore", "openai", "langfuse", "opentelemetry", "psycopg.pool", "psycopg"):
+                 "httpcore", "openai", "anthropic", "langfuse", "opentelemetry", "psycopg.pool", "psycopg"):
         logging.getLogger(name).setLevel(logging.CRITICAL + 1)
 
 
@@ -230,26 +230,10 @@ class ChatService:
             return
 
     def run(self, owner, request, request_id, *, deadline=None, prior_turns=None, telemetry=None, local_diagnostic=None,
-            combined_answer=False, skip_partial_rewrite=False, retriever_factory=None, company_name=None):
+            combined_answer=False, skip_partial_rewrite=False, retriever_factory=None, company_name=None, on_stage=None):
         deadline = deadline if deadline is not None else monotonic() + self.deadline
         if deadline <= monotonic():
             raise deadline_error()
-        # turn, result, error = None, None, "internal_error"
-        # try:
-        #     with self.threads.thread(owner, request.thread_id, request_id, timeout=deadline - monotonic()) as thread:
-        #         replay = thread.replay(request_id, request.question)
-        #         if replay is not None:
-        #             return replay
-        #         history = thread.history()
-        #         if prior_turns is not None:
-        #             history = prior_turns
-        #         turn = Turn(self.model, self.retriever_factory(), request_id, thread.id, deadline,
-        #                     local_diagnostic=local_diagnostic)
-        #         result = answer(request.question, history, turn, self.recursion_limit, combined_answer=combined_answer)
-        #         thread.commit(request.question, history, result, turn.guard)
-        #         # For Postgres, failure here rolls the receipt and checkpoint back together.
-        #         turn.guard()
-        #     return result
         turn, result, error = None, None, "internal_error"
         run_started = last_mark = monotonic()
         timings_ms = {}
@@ -276,7 +260,7 @@ class ChatService:
                 factory = retriever_factory if retriever_factory is not None else self.retriever_factory
                 turn = Turn(self.model, factory(), request_id, thread.id, deadline,
                             local_diagnostic=local_diagnostic, enforce_scope=self.enforce_scope,
-                            company_name=company_name,
+                            company_name=company_name, on_stage=on_stage,
                             debug_calls={} if self.trace_content and self.tracer is not None else None)
                 if self.timed_traces and self.tracer is not None:
                     turn.trace_observations = TimedObservations(
@@ -329,6 +313,7 @@ def live_service(*, persistent=True, threads=None, secondary_model=None):
     suppress_provider_logs()
     values = settings_values()
     chat = chat_settings(values, persistent=persistent)
+    provider, provider_api_key, provider_model_id = chat_provider_settings(values)
     search = load_search_settings(ENV_PATH, live=True, require_voyage=False)
     index = replace(search.index, timeout=chat.provider_timeout, retries=chat.retries)
     search = replace(search, index=index)
@@ -359,34 +344,26 @@ def live_service(*, persistent=True, threads=None, secondary_model=None):
                 stack.callback(tracer.shutdown)
             except Exception:  # noqa: BLE001 - tracing is optional to answer delivery
                 tracer = None
-        # yield ChatService(
-        #     threads, Gemini(gemini, chat.generate, chat.grade, chat.provider_timeout, chat.retries),
-        #     lambda: Retriever(ReadOnlyQdrant(qdrant), gemini, None, plan, collection, search),
-        #     deadline=chat.deadline, recursion_limit=chat.recursion_limit, collection=collection, tracer=tracer,
-        #     embedding_model=index.contract.embedding_model,
-        # )
-        provider, provider_key, provider_model = chat_provider_settings(values)
-
         if provider == "anthropic":
             client = stack.enter_context(
-                Anthropic(api_key=provider_key, max_retries=0)
+                Anthropic(api_key=provider_api_key, max_retries=0)
             )
             model = AnthropicChat(
-                client, provider_model, chat.provider_timeout, chat.retries
+                client, provider_model_id, chat.provider_timeout, chat.retries
             )
         elif provider == "openrouter":
             client = stack.enter_context(OpenAI(
-                api_key=provider_key,
+                api_key=provider_api_key,
                 base_url="https://openrouter.ai/api/v1",
                 max_retries=0,
             ))
-            model = OpenRouterChat(client, provider_model, chat.provider_timeout, chat.retries)
+            model = OpenRouterChat(client, provider_model_id, chat.provider_timeout, chat.retries)
         elif provider == "openai":
             client = stack.enter_context(
-                OpenAI(api_key=provider_key, max_retries=0)
+                OpenAI(api_key=provider_api_key, max_retries=0)
             )
             model = OpenAIChat(
-                client, provider_model, chat.provider_timeout, chat.retries
+                client, provider_model_id, chat.provider_timeout, chat.retries
             )
         else:
             model = Gemini(

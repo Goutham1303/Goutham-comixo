@@ -9,6 +9,7 @@ from uuid import uuid4
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
+from psycopg.errors import UndefinedTable
 from qdrant_client import models
 
 from cookr_studio import cloud_demo
@@ -81,6 +82,11 @@ class FakeQdrant:
 
     def scroll(self, name, *, scroll_filter, **kwargs):
         return self.scoped(name, scroll_filter), None
+
+    def retrieve(self, name, *, ids, with_payload, with_vectors, consistency):
+        assert name == UPLOADS_COLLECTION and with_payload and not with_vectors
+        assert consistency == models.ReadConsistencyType.ALL
+        return [self.points[str(point_id)] for point_id in ids if str(point_id) in self.points]
 
     def upsert(self, name, *, points, wait, update_mode):
         assert name == UPLOADS_COLLECTION and wait and update_mode == models.UpdateMode.INSERT_ONLY
@@ -214,10 +220,17 @@ def studio_uploads(monkeypatch, request):
         factory_calls.append(True)
         yield service
 
-    with TestClient(cloud_demo.create_app(factory), base_url="http://localhost") as client:
+    records = {}
+    registry = SimpleNamespace(get=records.get, save=lambda record: records.__setitem__(record.document_id, record))
+
+    def studio_client():
+        return TestClient(cloud_demo.create_app(factory, upload_registry=registry), base_url="http://localhost")
+
+    with studio_client() as client:
         yield SimpleNamespace(client=client, qdrant=qdrant, embeddings=embeddings, calls=calls,
                               pinned_queries=pinned_queries, factory_calls=factory_calls, index=uploads,
-                              failure=failure, text_provider=text_provider, instructions=instructions)
+                              failure=failure, text_provider=text_provider, instructions=instructions,
+                              restart=studio_client, records=records, registry=registry)
 
 
 def upload(studio, filename, content):
@@ -344,7 +357,7 @@ def test_indexing_retry_keeps_partial_points_inaccessible_and_reuses_them(studio
     def wait_then_index(doc_id, chunks):
         entered.set()
         assert release.wait(10)
-        index(doc_id, chunks)
+        return index(doc_id, chunks)
 
     monkeypatch.setattr(studio.index, "index", wait_then_index)
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -372,6 +385,66 @@ def test_indexing_retry_keeps_partial_points_inaccessible_and_reuses_them(studio
     assert failed == resumed and set(first).isdisjoint(resumed)
     assert [len(batch) for _, batch in studio.embeddings] == [16, 2, 2]
     assert chat(studio, doc_id).status_code == 200
+
+
+@pytest.mark.parametrize("filename", ["office.pdf", "office.md"])
+def test_repeat_upload_after_restart_reuses_index_without_extraction(studio_uploads, monkeypatch, filename):
+    studio = studio_uploads
+    pdf = filename.endswith(".pdf")
+    data = make_pdf("The office opens at nine.") if pdf else b"# Office\n\nThe office opens at nine."
+    doc_id = upload(studio, filename, data).json()["id"]
+    assert status(studio, doc_id) == "Ready"
+    record, = studio.records.values()
+    assert record.content_sha256 == hashlib.sha256(data).hexdigest()
+    assert record.collection == UPLOADS_COLLECTION
+    initial_embeddings = len(studio.embeddings)
+    initial_writes = len(studio.qdrant.writes)
+
+    def unexpected_extraction(*args):
+        pytest.fail("A verified repeat upload should skip extraction.")
+
+    monkeypatch.setattr(cloud_demo, "extract_pdf" if pdf else "extract_markdown", unexpected_extraction)
+    with studio.restart() as client:
+        restarted = SimpleNamespace(client=client)
+        response = upload(restarted, filename, data)
+        assert response.status_code == 201
+        assert response.json()["id"] == doc_id
+        assert response.json()["status"] == "Ready"
+        assert len(studio.embeddings) == initial_embeddings
+        assert len(studio.qdrant.writes) == initial_writes
+        answer = chat(restarted, doc_id).json()
+        assert answer["citations"][0]["source_filename"] == filename
+        assert answer["citations"][0]["page"] == (2 if pdf else None)
+        assert excerpts(restarted, doc_id, "When does the office open?").json()["excerpts"]
+
+
+def test_registered_upload_with_missing_chunk_is_repaired(studio_uploads):
+    studio = studio_uploads
+    data = b"# Office\n\nThe office opens at nine."
+    doc_id = upload(studio, "office.md", data).json()["id"]
+    assert status(studio, doc_id) == "Ready"
+    assert studio.records
+    studio.qdrant.points.clear()
+
+    with studio.restart() as client:
+        restarted = SimpleNamespace(client=client)
+        response = upload(restarted, "office.md", data)
+        assert response.json()["status"] == "Indexing"
+        assert status(restarted, doc_id) == "Ready"
+        assert len(studio.qdrant.writes) == 2
+
+
+def test_upload_can_finish_before_registry_migration_is_applied(studio_uploads, monkeypatch):
+    studio = studio_uploads
+
+    def missing_table(*args):
+        raise UndefinedTable("Synthetic unmigrated database")
+
+    monkeypatch.setattr(studio.registry, "get", missing_table)
+    monkeypatch.setattr(studio.registry, "save", missing_table)
+    response = upload(studio, "office.md", b"# Office\n\nThe office opens at nine.")
+    assert response.status_code == 201
+    assert status(studio, response.json()["id"]) == "Ready"
 
 
 def test_selecting_original_pdf_never_uses_upload_index(studio_uploads):

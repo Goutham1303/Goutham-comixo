@@ -1,12 +1,14 @@
-"""Create a minimal versioned API mount from a verified local ingestion run."""
+"""Export the files required by the staging API from one verified ingestion run."""
+
 import argparse
 import hashlib
+import json
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from deploy.runtime import verify_artifacts
-from rag.indexing.inputs import INPUT_ROOT
+from rag.indexing.inputs import INPUT_ROOT, read_artifact
 
 
 def export(root, destination):
@@ -16,17 +18,25 @@ def export(root, destination):
     if target.exists():
         verify_artifacts(target)
         return target
+
+    relative_run = Path("runs") / plan.run_id
+    source_run = root.resolve(strict=True) / relative_run
     with TemporaryDirectory(dir=destination) as temp:
-        staged = Path(temp) / "mount"
-        relative = Path("runs") / plan.run_id
-        (staged / relative).mkdir(parents=True)
+        staged_bundle = Path(temp) / "mount"
+        staged_run = staged_bundle / relative_run
+        staged_run.mkdir(parents=True)
         for name in ("chunks.jsonl", "ingestion_report.json"):
-            shutil.copyfile(root / relative / name, staged / relative / name)
-        coverage = (root / relative / "development_coverage.json").read_bytes()
-        (staged / relative / "coverage.sha256").write_text(hashlib.sha256(coverage).hexdigest(), encoding="ascii")
-        (staged / "current.json").write_text('{"run":"runs/' + plan.run_id + '"}', encoding="utf8")
-        verify_artifacts(staged)
-        staged.rename(target)
+            shutil.copyfile(source_run / name, staged_run / name)
+        coverage = read_artifact(source_run, "development_coverage.json")
+        (staged_run / "coverage.sha256").write_text(hashlib.sha256(coverage).hexdigest(), encoding="ascii")
+        (staged_bundle / "current.json").write_text(json.dumps({"run": relative_run.as_posix()}), encoding="utf-8")
+        verify_artifacts(staged_bundle)
+        try:
+            staged_bundle.rename(target)
+        except OSError:
+            if not target.is_dir():
+                raise
+            verify_artifacts(target)
     return target
 
 

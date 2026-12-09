@@ -11,6 +11,7 @@ from qdrant_client import models
 
 from rag.indexing.inputs import (
     ALIAS,
+    APP_ENV_KEYS,
     IndexContract,
     IndexingError,
     load_plan,
@@ -222,7 +223,9 @@ def test_invalid_pointer_and_stable_point_id(ingestion_run, plan):
     assert len(set(ids)) == 2 and all(UUID(value).version == 5 for value in ids)
 
 
-def test_settings_never_accept_production_targets(tmp_path):
+def test_settings_never_accept_production_targets(tmp_path, monkeypatch):
+    for name in APP_ENV_KEYS:
+        monkeypatch.delenv(name, raising=False)
     env = tmp_path / "synthetic.env"
     env.write_text("APP_ENV=dev\nQDRANT_COLLECTION=prod_docs\n", encoding="utf-8")
     with pytest.raises(IndexingError, match="requires APP_ENV=dev"):
@@ -317,7 +320,8 @@ def test_physical_dev_docs_conflict_stops_before_writes(plan):
 
 
 def test_deployment_checks_environment_and_immutable_run(ingestion_run, monkeypatch):
-    from deploy import runtime
+    from deploy import export_artifact, runtime
+    from deploy.fixture_smoke import smoke
     from rag.ingestion.__main__ import publish
 
     root, manifest, _, run, _ = ingestion_run
@@ -328,7 +332,16 @@ def test_deployment_checks_environment_and_immutable_run(ingestion_run, monkeypa
     with pytest.raises(IndexingError, match="Staging requires"):
         runtime.require_staging()
     monkeypatch.setenv("APP_ENV", "dev")
+    monkeypatch.delenv("TRACE_CONTENT", raising=False)
     runtime.require_staging()
+    settings.write_text("APP_ENV=prod\nQDRANT_COLLECTION=dev_docs\nLANGFUSE_TRACING_ENVIRONMENT=dev\n")
+    with pytest.raises(IndexingError, match="Staging requires"):
+        runtime.require_staging()
+    settings.write_text("APP_ENV=dev\nQDRANT_COLLECTION=dev_docs\nLANGFUSE_TRACING_ENVIRONMENT=dev\n")
+    monkeypatch.setenv("TRACE_CONTENT", "true")
+    with pytest.raises(IndexingError, match="metadata-only"):
+        runtime.require_staging()
+    monkeypatch.setenv("TRACE_CONTENT", "false")
     data = {p.name: p.read_bytes() for p in run.iterdir()}
     data["development_coverage.json"] = b"{}"
     published = publish(root, data)
@@ -337,6 +350,10 @@ def test_deployment_checks_environment_and_immutable_run(ingestion_run, monkeypa
     monkeypatch.setenv("COOKR_COLLECTION", plan.collection)
     monkeypatch.setenv("COOKR_CORPUS_SHA256", plan.corpus["sha256"])
     assert runtime.verify_artifacts(root, manifest).collection == plan.collection
+    monkeypatch.setattr(export_artifact, "verify_artifacts", lambda path: runtime.verify_artifacts(path, manifest))
+    bundle = export_artifact.export(root, manifest.parent / "release")
+    assert export_artifact.export(root, manifest.parent / "release") == bundle
+    assert len(smoke(bundle, manifest)) == 10
     (published / "ingestion_report.json").write_bytes(data["ingestion_report.json"] + b" ")
     with pytest.raises(IndexingError, match="digest mismatch"):
         runtime.verify_artifacts(root, manifest)

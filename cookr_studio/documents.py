@@ -22,13 +22,17 @@ class ExtractedDocument:
     skipped: int = 0
 
 
+def pipeline_fingerprint(kind):
+    recipe = {"studio": 1} if kind == "pdf" else {"studio": 1, "format": kind}
+    return fingerprint(recipe)
+
+
 def chunks(pages, data, filename, document_id, kind):
     manifest = {
         "doc_id": str(document_id), "filename": filename,
         "sha256": hashlib.sha256(data).hexdigest(), "page_count": len(pages),
     }
-    recipe = {"studio": 1} if kind == "pdf" else {"studio": 1, "format": kind}
-    return build_chunks(pages, manifest, fingerprint(recipe))
+    return build_chunks(pages, manifest, pipeline_fingerprint(kind))
 
 
 def extract_pdf(data, filename, document_id):

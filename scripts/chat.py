@@ -1,140 +1,16 @@
-
-# from time import perf_counter
-# from uuid import uuid4
-
-# from rag.agent.contracts import ChatRequest
-# from rag.agent.errors import ChatError
-# from rag.agent.service import live_service
-# from rag.storage.chat import MemoryThreads
-
-
-
-# def main():
-#     owner = "terminal-test-user"
-#     thread_id = None
-
-#     print("\n=== Cookr RAG Interactive Chat ===")
-#     print("Ask questions about Cookr.")
-#     print("Type 'exit' to stop.\n")
-
-#     with live_service(
-#         persistent=False,
-#         threads=MemoryThreads()
-#     ) as service:
-
-#         while True:
-#             question = input("\nYou: ").strip()
-
-#             if question.lower() in ("exit", "quit"):
-#                 print("\nSession ended.")
-#                 break
-
-#             if not question:
-#                 continue
-
-#             request = ChatRequest(
-#                 question=question,
-#                 thread_id=thread_id
-#             )
-
-#             telemetry = {}
-#             started_at = perf_counter()
-
-#             try:
-#                 response = service.run(
-#                     owner,
-#                     request,
-#                     uuid4(),
-#                     telemetry=telemetry
-#                 )
-
-#                 thread_id = response.thread_id
-
-#                 print("\nCookr:")
-#                 print(response.text)
-
-#                 print("\nOutcome:", response.outcome)
-
-#                 if response.citations:
-#                     print("\nCitations:")
-#                     for citation in response.citations:
-#                         print(citation.model_dump())
-
-#             except ChatError as exc:
-#                 print("\nAgent error:", str(exc))
-#                 print("Trace ID:", getattr(exc, "trace_id", None))
-
-#             except Exception as exc:
-#                 print(
-#                     "\nUnexpected error:",
-#                     type(exc).__name__,
-#                     str(exc)
-#                 )
-
-#             finally:
-#                 total_ms = (perf_counter() - started_at) * 1000
-
-#                 print(f"\n{'=' * 45}")
-#                 print(f"TOTAL LATENCY: {total_ms:.2f} ms")
-#                 print(f"{'=' * 45}")
-
-#                 # Individual LangGraph node timings
-#                 node_timings = telemetry.get("node_ms", {})
-
-#                 if node_timings:
-#                     print("\nSTAGE BREAKDOWN:")
-
-#                     for stage, durations in node_timings.items():
-#                         for attempt, duration in enumerate(durations, 1):
-#                             print(
-#                                 f"{stage} #{attempt}: "
-#                                 f"{duration:.2f} ms"
-#                             )
-
-#                     graph_total = sum(
-#                         sum(durations)
-#                         for durations in node_timings.values()
-#                     )
-
-#                     print(f"Graph node time: {graph_total:.2f} ms")
-
-#                 # Gemini API call information
-#                 model_calls = telemetry.get("model_calls", [])
-
-#                 if model_calls:
-#                     print("\nMODEL CALLS:")
-
-#                     for call in model_calls:
-#                         print(
-#                             f"Stage: {call['stage']} | "
-#                             f"Model: {call['model']} | "
-#                             f"Attempts: {call['attempts']} | "
-#                             f"Tokens: {call.get('usage', {})}"
-#                         )
-
-#                 failed_stage = telemetry.get("failed_stage")
-
-#                 if failed_stage:
-#                     print(f"\nFailed stage: {failed_stage}")
-
-#                 print(f"{'=' * 45}")
-
-
-# if __name__ == "__main__":
-#     main()
-
-
+"""Run the interactive development chat or a focused rider-insurance diagnostic."""
 
 import argparse
+import json
+import sys
 from time import perf_counter
 from uuid import uuid4
-import json
 
 from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError
-from rag.agent.service import live_service
-from rag.storage.chat import MemoryThreads
 from rag.agent.service import live_service, trace_id_for
+from rag.indexing.inputs import IndexingError
+from rag.storage.chat import MemoryThreads
 
 
 def print_call_diagnostics(call):
@@ -229,18 +105,6 @@ def diagnose_rider_insurance(service):
     print("Final answer")
     print(response.text)
     print(f"Trace ID: {trace_id_for(response.request_id, response.thread_id)}")
-    # for call in telemetry.get("model_calls", []):
-    #     if call["stage"] == "assess":
-    #         info = call.get("diagnostic", {})
-    #         print(f"Assessment schema SHA-256: {info.get('schema_sha256')}")
-    #         for attempt in info.get("attempts", []):
-    #             print(
-    #                 f"  Attempt {attempt['attempt']}: "
-    #                 f"timeout_ms={attempt.get('timeout_ms')}, "
-    #                 f"http_status={attempt.get('http_status')}"
-    #             )
-    #         if call.get("assessment_fallback_reason"):
-    #             print(f"  Fallback: {call['assessment_fallback_reason']}")
     return response
 
 
@@ -315,12 +179,8 @@ def main():
                 print("\nAgent error:", str(exc))
                 print("Trace ID:", getattr(exc, "trace_id", None))
 
-            except Exception as exc:
-                print(
-                    "\nUnexpected error:",
-                    type(exc).__name__,
-                    str(exc)
-                )
+            except Exception:  # SDK exceptions can contain request or connection secrets.
+                print("\nThe chat request could not be completed.", file=sys.stderr)
 
             finally:
                 total_ms = (perf_counter() - started_at) * 1000
@@ -349,7 +209,6 @@ def main():
 
                     print(f"Graph node time: {graph_total:.2f} ms")
 
-                # Gemini API call information and failed-stage diagnostics
                 model_calls = telemetry.get("model_calls", [])
                 failed_stage = telemetry.get("failed_stage")
 
@@ -364,8 +223,6 @@ def main():
                             f"Tokens: {call.get('usage', {})}"
                         )
 
-                        # if call["stage"] == failed_stage:
-                        #     print_call_diagnostics(call)
                         if call["attempts"] > 1 or call["stage"] == failed_stage:
                             print_call_diagnostics(call)
 
@@ -376,4 +233,11 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (ChatError, IndexingError) as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from None
+    except Exception:
+        print("The chat CLI could not start or complete the session.", file=sys.stderr)
+        raise SystemExit(1) from None

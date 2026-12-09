@@ -1,6 +1,7 @@
 """Bounded, turn-local LangGraph workflow for Cookr answers."""
 
 import re
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
@@ -71,6 +72,7 @@ class Turn:
     debug_retrievals: list = field(default_factory=list, repr=False)
 
     trace_observations: object = field(default=None, repr=False)
+    on_stage: Callable[[str], None] | None = field(default=None, repr=False)
 
     def record_call(self, metadata):
         index = len(self.calls)
@@ -551,6 +553,8 @@ def measured(node):
     def invoke(state: State, runtime: Runtime[Turn]):
         turn = runtime.context
         turn.guard()
+        if turn.on_stage is not None:
+            turn.on_stage(node.__name__)
         began = perf_counter()
         token = PROVIDER_GUARD.set(turn.guard)
         trace = turn.trace_observations

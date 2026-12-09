@@ -60,7 +60,7 @@ def load_search_settings(path, *, live, require_voyage):
         raise IndexingError("Phase 4 requires VOYAGE_RERANK_MODEL=rerank-3-lite")
     key = values.get("VOYAGE_API_KEY")
     if live and require_voyage and (not key or not key.strip()):
-        raise IndexingError("missing local .env setting: VOYAGE_API_KEY")
+        raise IndexingError("missing setting: VOYAGE_API_KEY")
     return SearchSettings(index, *limits, model, key)
 
 

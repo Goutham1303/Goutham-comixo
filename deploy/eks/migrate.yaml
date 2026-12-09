@@ -10,15 +10,20 @@ spec:
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
-      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
-      - name: migrate
-        image: cookr-api:phase7-rc1
-        command: ["python", "-c", "from deploy.runtime import require_staging; require_staging(); from rag.storage.__main__ import main; raise SystemExit(main())", "setup"]
-        env: [{name: APP_ENV, value: dev}]
-        resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 512Mi}}
-        securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
-        volumeMounts: [{name: settings, mountPath: /app/.env, subPath: settings, readOnly: true}]
+        - name: migrate
+          image: cookr-api:phase7-rc1
+          workingDir: /app
+          command:
+            - python
+            - -c
+            - "from deploy.runtime import require_staging; require_staging(); from rag.storage.__main__ import main; raise SystemExit(main())"
+            - setup
+          env: [{name: APP_ENV, value: dev}, {name: TRACE_CONTENT, value: "false"}]
+          resources: {requests: {cpu: "100m", memory: "256Mi"}, limits: {memory: "512Mi"}}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          volumeMounts: [{name: settings, mountPath: /app/.env, subPath: settings, readOnly: true}]
       volumes:
-      - name: settings
-        secret: {secretName: cookr-dev-migration, items: [{key: settings, path: settings}]}
+        - name: settings
+          secret: {secretName: cookr-dev-migration, items: [{key: settings, path: settings}]}

@@ -15,30 +15,29 @@ spec:
       automountServiceAccountToken: false
       restartPolicy: Never
       terminationGracePeriodSeconds: 50
-      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
-      - name: index
-        image: cookr-index:phase7-rc1
-        securityContext:
-          allowPrivilegeEscalation: false
-          capabilities: {drop: ["ALL"]}
-        resources:
-          requests: {cpu: "500m", memory: "384Mi"}
-          limits: {memory: "512Mi"}
-        env:
-        - {name: APP_ENV, value: dev}
-        - {name: COOKR_RUN_ID, value: "818db9436fcf042a78aed70ff43dbd748cd300277a443538ddb512d02cef111d"}
-        - {name: COOKR_COLLECTION, value: "dev_docs_v_6854073d83d875f82346606d2a4566b20ec4702ad84ac3c019b0982723869995"}
-        - {name: COOKR_CORPUS_SHA256, value: "36c2ca8a233403724b43a98395a144f417e32c98b8e60ec6dd975845390cf64b"}
-        volumeMounts:
-        - {name: settings, mountPath: /app/.env, subPath: settings, readOnly: true}
-        - {name: artifacts, mountPath: /app/data/processed/cookr, readOnly: false}
-        - {name: inputs, mountPath: /app/data/raw, subPath: raw, readOnly: true}
-        - {name: inputs, mountPath: /app/evals/golden.jsonl, subPath: golden.jsonl, readOnly: true}
+        - name: index
+          image: cookr-index:phase7-rc1
+          workingDir: /app
+          command: ["python", "-m", "deploy.index_job"]
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          resources: {requests: {cpu: "500m", memory: "384Mi"}, limits: {memory: "512Mi"}}
+          env:
+            - {name: APP_ENV, value: dev}
+            - {name: TRACE_CONTENT, value: "false"}
+            - {name: COOKR_RUN_ID, value: "818db9436fcf042a78aed70ff43dbd748cd300277a443538ddb512d02cef111d"}
+            - {name: COOKR_COLLECTION, value: "dev_docs_v_6854073d83d875f82346606d2a4566b20ec4702ad84ac3c019b0982723869995"}
+            - {name: COOKR_CORPUS_SHA256, value: "36c2ca8a233403724b43a98395a144f417e32c98b8e60ec6dd975845390cf64b"}
+          volumeMounts:
+            - {name: settings, mountPath: /app/.env, subPath: settings, readOnly: true}
+            - {name: artifacts, mountPath: /app/data/processed/cookr}
+            - {name: inputs, mountPath: /app/data/raw, subPath: raw, readOnly: true}
+            - {name: inputs, mountPath: /app/evals/golden.jsonl, subPath: golden.jsonl, readOnly: true}
       volumes:
-      - name: settings
-        secret: {secretName: cookr-dev-index, items: [{key: settings, path: settings}]}
-      - name: artifacts
-        persistentVolumeClaim: {claimName: cookr-index-work-dev, readOnly: false}
-      - name: inputs
-        persistentVolumeClaim: {claimName: cookr-index-input-36c2ca8a, readOnly: true}
+        - name: settings
+          secret: {secretName: cookr-dev-index, items: [{key: settings, path: settings}]}
+        - name: artifacts
+          persistentVolumeClaim: {claimName: cookr-index-work-dev}
+        - name: inputs
+          persistentVolumeClaim: {claimName: cookr-index-input-36c2ca8a, readOnly: true}

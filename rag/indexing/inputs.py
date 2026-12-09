@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import os
 import re
 from dataclasses import asdict, dataclass, field, replace
 from urllib.parse import urlsplit
@@ -16,6 +17,20 @@ from rag.ingestion.chunk import fingerprint
 
 INPUT_ROOT = CORPUS_DIR.parent / "processed" / "cookr"
 ENV_PATH = CORPUS_DIR.parents[1] / ".env"
+# Process settings can override a local file without copying unrelated host secrets.
+APP_ENV_KEYS = """
+    APP_ENV CHAT_PROVIDER CHAT_DEADLINE_SECONDS CHAT_PROVIDER_TIMEOUT_SECONDS
+    GRAPH_RECURSION_LIMIT PROVIDER_MAX_RETRIES REQUEST_TIMEOUT_SECONDS
+    GEMINI_API_KEY GEMINI_GENERATION_MODEL GEMINI_GRADING_MODEL GEMINI_EMBEDDING_MODEL EMBEDDING_DIMENSIONS
+    OPENAI_API_KEY OPENAI_CHAT_MODEL ANTHROPIC_API_KEY ANTHROPIC_CHAT_MODEL
+    OPENROUTER_API_KEY OPENROUTER_CHAT_MODEL
+    QDRANT_URL QDRANT_API_KEY QDRANT_COLLECTION QDRANT_DENSE_VECTOR QDRANT_SPARSE_VECTOR QDRANT_BM25_MODEL
+    DENSE_PREFETCH_K SPARSE_PREFETCH_K RERANK_CANDIDATES CONTEXT_TOP_K VOYAGE_API_KEY VOYAGE_RERANK_MODEL
+    DATABASE_URL DATABASE_DIRECT_URL LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY LANGFUSE_BASE_URL
+    LANGFUSE_TRACING_ENVIRONMENT TRACE_CONTENT
+    COOKR_STUDIO_COMPANIES COOKR_STUDIO_COMBINED_ANSWER COOKR_STUDIO_SKIP_PARTIAL_REWRITE
+    COOKR_STUDIO_WARM_NEON COOKR_STUDIO_SECONDARY_MODEL
+""".split()
 ALIAS = "dev_docs"
 EMBEDDING_MODEL = "gemini-embedding-001"
 SPARSE_MODEL = "qdrant/bm25"
@@ -67,7 +82,7 @@ class Settings:
     qdrant_key: str | None = field(repr=False)
 
 
-def read_environment(path):
+def read_environment(path, *, process_overrides=True):
     logging.getLogger("dotenv.main").disabled = True
     try:
         with path.open(encoding="utf-8-sig") as stream:
@@ -76,6 +91,8 @@ def read_environment(path):
         values = {}
     except (OSError, UnicodeError, ValueError):
         raise IndexingError("could not read the local .env") from None
+    if process_overrides:
+        values.update({name: os.environ[name] for name in APP_ENV_KEYS if name in os.environ})
     return values
 
 
@@ -109,7 +126,7 @@ def settings_from_environment(values, *, live):
         names = ("GEMINI_API_KEY", "QDRANT_URL", "QDRANT_API_KEY")
         missing = [name for name, value in zip(names, secrets, strict=True) if not value or not value.strip()]
         if missing:
-            raise IndexingError("missing local .env settings: " + ", ".join(missing))
+            raise IndexingError("missing settings: " + ", ".join(missing))
         try:
             url = urlsplit(secrets[1])
             if (

@@ -56,7 +56,7 @@ def write_report(report, directory):
     return path
 
 
-def main():
+def main(argv=None, *, validate_plan=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="validate the local input only (default)")
@@ -64,7 +64,7 @@ def main():
     parser.add_argument("--input-root", type=Path, default=INPUT_ROOT)
     parser.add_argument("--manifest", type=Path, default=MANIFEST_PATH)
     parser.add_argument("--dataset", type=Path, default=GOLDEN_PATH)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     logging.disable(logging.CRITICAL)
     warnings.simplefilter("ignore")
@@ -72,6 +72,8 @@ def main():
     try:
         settings = load_settings(ENV_PATH, live=False)
         plan = load_plan(args.input_root, args.manifest, args.dataset, settings.contract)
+        if validate_plan is not None:
+            validate_plan(plan, args.input_root)
         report.update(plan.describe())
         report.update(
             gemini_embedding_calls={plan.contract.document_task: 0, plan.contract.query_task: 0},

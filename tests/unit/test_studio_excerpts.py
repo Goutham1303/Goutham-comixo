@@ -2,6 +2,7 @@ import hashlib
 import json
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -37,7 +38,7 @@ def studio(monkeypatch, request):
     monkeypatch.setenv("COOKR_STUDIO_COMBINED_ANSWER", "1" if combined else "0")
     monkeypatch.setenv("COOKR_STUDIO_SECONDARY_MODEL", secondary or "")
     monkeypatch.setenv("COOKR_STUDIO_SKIP_PARTIAL_REWRITE", "1" if mode == "skip_partial" else "0")
-    monkeypatch.delenv("COOKR_STUDIO_WARM_NEON", raising=False)
+    monkeypatch.setenv("COOKR_STUDIO_WARM_NEON", "0")
     rows = json.loads((Path(__file__).resolve().parents[1] / "fixtures" / "rider_insurance_chunks.json")
                       .read_text(encoding="utf-8"))
     leadership = {**rows[0], "chunk_id": "leadership", "page": 3, "heading_path": ["Who runs Cookr?"],
@@ -106,6 +107,8 @@ def studio(monkeypatch, request):
             stage = "assess"
             response = assessed_draft(data)["assessment"]
         calls.append(stage)
+        if hook := failure.get("stage_hook"):
+            hook(stage)
         status = failure.get("models", {}).get((stage, kwargs["model"]))
         if status and failure.get("once"):
             del failure["models"][(stage, kwargs["model"])]
@@ -163,6 +166,69 @@ def ask(client, document, thread=None, question=QUESTION):
                        headers={**HEADERS, "Idempotency-Key": str(uuid4())})
 
 
+def test_studio_stream_sends_progress_before_verification_and_replays_saved_answer(studio):
+    client, document, calls, _, failure, threads, _ = studio
+    path = f"/api/documents/{document}/chat/stream"
+    headers = {**HEADERS, "Idempotency-Key": str(uuid4()), "Content-Type": "application/json"}
+    request_body = json.dumps({"question": QUESTION}).encode()
+    saw_progress = Event()
+    events = []
+
+    def stage_hook(stage):
+        if stage == "verify":
+            assert saw_progress.wait(timeout=5), "No progress reached the response while the turn was running."
+
+    failure["stage_hook"] = stage_hook
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif message.get("body"):
+            event = json.loads(message["body"])
+            events.append(event)
+            if event.get("message") == "Checking the answer against the sources…":
+                saw_progress.set()
+            if event["type"] == "answer":
+                assert len(threads.receipts) == 1
+
+    async def receive():
+        return {"type": "http.request", "body": request_body}
+
+    client.portal.call(client.app, {
+        "type": "http", "http_version": "1.1", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "method": "POST", "scheme": "http", "path": path, "query_string": b"",
+        "headers": [(name.lower().encode(), value.encode()) for name, value in
+                    {**headers, "Host": "localhost"}.items()],
+        "client": ("127.0.0.1", 12345), "server": ("localhost", 80),
+    }, receive, send)
+
+    assert all(event["type"] == "progress" for event in events[:-1])
+    assert events[-1]["type"] == "answer"
+    answer = events[-1]["data"]
+    assert answer["text"] == CLAIM and answer["citations"][0]["page"] == 12
+    assert calls == ["assess", "generate", "verify"]
+
+    replay = client.post(path, headers=headers, json={"question": QUESTION})
+    assert replay.headers["content-type"].startswith("application/x-ndjson")
+    replay_events = [json.loads(line) for line in replay.text.splitlines()]
+    assert [event["type"] for event in replay_events] == ["progress", "answer"]
+    assert replay_events[-1]["data"]["thread_id"] == answer["thread_id"]
+    assert calls == ["assess", "generate", "verify"]
+
+
+def test_studio_stream_ends_with_safe_error_and_preserves_excerpt_fallback(studio):
+    client, document, _, _, failure, threads, _ = studio
+    failure["stage"] = "verify"
+    path = f"/api/documents/{document}/chat/stream"
+    response = client.post(path, headers={**HEADERS, "Idempotency-Key": str(uuid4())}, json={"question": QUESTION})
+    events = [json.loads(line) for line in response.text.splitlines()]
+    assert all(event["type"] == "progress" for event in events[:-1])
+    assert events[-1]["type"] == "error"
+    assert events[-1]["data"]["can_show_excerpts"] is True
+    assert "Private" not in response.text
+    assert not threads.receipts
+
+
 @pytest.mark.parametrize("stage", ["resolve", "verify"])
 def test_studio_excerpts_after_gemini_failure(studio, stage):
     client, document, calls, retrieved, failure, threads, rows = studio
@@ -200,7 +266,8 @@ def test_unrelated_excerpt_is_empty_and_unknown_document_is_rejected(studio):
     assert client.post(f"/api/documents/{uuid4()}/excerpts", json={"question": QUESTION}, headers=HEADERS).status_code == 404
 
 
-def test_pinned_excerpts_qualify_each_topic_and_merge_unique_chunks():
+def test_pinned_excerpts_qualify_each_topic_and_merge_unique_chunks(monkeypatch):
+    monkeypatch.setenv("COOKR_STUDIO_WARM_NEON", "0")
     pdf = CORPUS_DIR / cloud_demo.PDF_NAME
     if not pdf.is_file() or not (cloud_demo.INPUT_ROOT / "current.json").is_file():
         pytest.skip("Pinned PDF and local ingestion artifacts are required for the corpus regression.")

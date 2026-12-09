@@ -179,25 +179,19 @@ class Gemini:
                        "thinking_level": config.thinking_config.thinking_level.value}
             attempts.append(attempt)
             sdk_started = monotonic()
+            status = "ok"
             try:
                 return self.client.models.generate_content(model=model, contents=contents, config=config)
             except Exception as exc:
                 attempt.update(gemini_failure_details(exc))
-                if model == "gemini-3.5-flash-lite" and attempt.get("http_status") == 503:
-                    message = getattr(exc, "message", "")
-                    message = " ".join(message.split())[:400] if isinstance(message, str) else ""
-                    print(
-                        f"[Gemini HTTP 503] {stage} / {model} / "
-                        f"attempt {attempt['attempt']} / timeout {timeout_ms} ms: "
-                        f"{message or 'no SDK message'}",
-                        flush=True,
-                    )
+                http_status = attempt["http_status"]
+                status = f"HTTP {http_status}" if http_status is not None else "request failed"
                 raise
             finally:
                 sdk_ms = (monotonic() - sdk_started) * 1000
                 print(
                     f"[Gemini timing] {stage} / {model} / "
-                    f"attempt {attempt['attempt']} / {sdk_ms:.0f} ms",
+                    f"attempt {attempt['attempt']} / {sdk_ms:.0f} ms / {status}",
                     flush=True,
                 )
         try:

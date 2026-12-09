@@ -4,14 +4,8 @@
 .venv/
 __pycache__/
 .pytest_cache/
+.pytest-run-*/
 data/raw/*
 !data/raw/.gitkeep
 evals/results/
 data/processed/
-
-# Local environment and secrets
-.env
-.env.*
-.venv/
-__pycache__/
-.pytest_cache/

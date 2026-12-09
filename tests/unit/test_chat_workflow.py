@@ -9,6 +9,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from google.genai.errors import ServerError
 from pydantic import ValidationError
 
 from evals.validate import GOLDEN_PATH, MANIFEST_PATH, read_manifest
@@ -16,7 +17,9 @@ from rag.agent.contracts import Assessment, ChatRequest, Draft, Message
 from rag.agent.errors import ChatError
 from rag.agent.gemini import Gemini, provider_schema
 from rag.agent.service import ChatService
+from rag.agent.settings import chat_settings
 from rag.api.main import create_app
+from rag.indexing.inputs import read_environment
 from rag.retrieval.search import RankedChunk
 from rag.storage.chat import MemoryThreads
 from scripts.chat import diagnose_rider_insurance
@@ -632,6 +635,51 @@ def test_same_request_id_on_other_threads_uses_new_evidence_ids():
     second = chat.run("owner-two", request, key)
     assert first.thread_id != second.thread_id
     assert model.last_draft_id != stale
+
+
+def test_gemini_log_omits_raw_sdk_error(capsys):
+    secret = "synthetic-credential-from-sdk"
+
+    def fail(**kwargs):
+        raise ServerError(503, {"error": {"message": secret, "status": "UNAVAILABLE"}})
+
+    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=fail))
+    model = Gemini(sdk, "gemini-3.5-flash-lite", "gemini-3.5-flash-lite", 12, 0)
+    chat, _, _ = service(model=model)
+    with pytest.raises(ChatError) as error:
+        chat.run("owner", ChatRequest(question="Question for fixture"), uuid4())
+
+    captured = capsys.readouterr()
+    assert "[Gemini timing] assess / gemini-3.5-flash-lite / attempt 1" in captured.out
+    assert "HTTP 503" in captured.out
+    assert secret not in captured.out + captured.err + str(error.value)
+    assert secret not in str(error.value.provider_diagnostic)
+
+
+def test_process_settings_override_dotenv(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "GEMINI_GENERATION_MODEL=gemini-fixture\n"
+        "GEMINI_GRADING_MODEL=gemini-fixture\n"
+        "CHAT_DEADLINE_SECONDS=45\n"
+        "REQUEST_TIMEOUT_SECONDS=30\n",
+        encoding="utf-8",
+    )
+    names = ("GEMINI_GENERATION_MODEL", "GEMINI_GRADING_MODEL", "CHAT_DEADLINE_SECONDS",
+             "REQUEST_TIMEOUT_SECONDS", "CHAT_PROVIDER_TIMEOUT_SECONDS")
+    for name in names:
+        monkeypatch.delenv(name, raising=False)
+    assert chat_settings(read_environment(env_file), persistent=False).deadline == 45
+    monkeypatch.setenv("CHAT_DEADLINE_SECONDS", "60")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-process-value")
+    monkeypatch.setenv("UNRELATED_HOST_CREDENTIAL", "do-not-copy")
+    settings = read_environment(env_file)
+    assert chat_settings(settings, persistent=False).deadline == 60
+    assert settings["OPENROUTER_API_KEY"] == "test-process-value"
+    assert "UNRELATED_HOST_CREDENTIAL" not in settings
+    assert read_environment(tmp_path / "missing.env")["OPENROUTER_API_KEY"] == "test-process-value"
+    monkeypatch.setenv("CHAT_DEADLINE_SECONDS", "")
+    assert chat_settings(read_environment(env_file), persistent=False).deadline == 30
 
 
 def test_gemini_transport_retry_is_redacted_and_does_not_rewrite(monkeypatch):

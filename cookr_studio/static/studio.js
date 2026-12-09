@@ -35,19 +35,51 @@ function resetChat() {
   refresh();
 }
 
-async function request(url, options) {
-  const response = await fetch(url, {
+function requestError(data) {
+  const error = Error(typeof data.detail === "string" ? data.detail : "The request could not be processed.");
+  error.canShowExcerpts = data.can_show_excerpts === true;
+  return error;
+}
+
+function studioFetch(url, options) {
+  return fetch(url, {
     method: "POST",
     ...options,
     headers: {"X-Cookr-Studio": "1", ...options.headers},
   });
+}
+
+async function request(url, options) {
+  const response = await studioFetch(url, options);
   const data = await response.json();
-  if (!response.ok) {
-    const error = Error(typeof data.detail === "string" ? data.detail : "The request could not be processed.");
-    error.canShowExcerpts = data.can_show_excerpts === true;
-    throw error;
-  }
+  if (!response.ok) throw requestError(data);
   return data;
+}
+
+async function streamAnswer(url, options, onProgress) {
+  const response = await studioFetch(url, options);
+  if (!response.ok) throw requestError(await response.json());
+  if (!response.body) throw Error("The chat connection closed. Please retry.");
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = "";
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) throw Error("The chat connection closed. Please retry.");
+      const lines = (pending + value).split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (event.type === "progress") onProgress(event.message);
+        if (event.type === "answer") return event.data;
+        if (event.type === "error") throw requestError(event.data);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 function showDocument(data) {
@@ -203,11 +235,16 @@ async function send(event) {
   question.value = "";
   refresh();
   const waiting = addMessage("assistant", "Reading the evidence…");
+  waiting.setAttribute("role", "status");
   try {
-    const answer = await request("/api/documents/" + documentInfo.id + "/chat", {
+    const url = "/api/documents/" + documentInfo.id + "/chat";
+    const options = {
       headers: {"Content-Type": "application/json", "Idempotency-Key": retry.key},
       body: JSON.stringify({question: text, thread_id: thread}),
-    });
+    };
+    const answer = cloudStudio
+      ? await streamAnswer(url + "/stream", options, (message) => { waiting.lastChild.textContent = message; })
+      : await request(url, options);
     thread = answer.thread_id;
     retry = null;
     waiting.remove();

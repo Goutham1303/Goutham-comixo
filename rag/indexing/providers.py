@@ -76,38 +76,6 @@ _FIELD_NAMES = frozenset("""
 """.split())
 
 
-# def gemini_failure_details(exc):
-#     reason, _ = provider_failure(exc)
-#     result = {"http_status": int(reason[5:]) if reason.startswith("HTTP ") else None,
-#               "provider_code": None, "provider_reason": None, "field_violations": []}
-#     if not isinstance(exc, errors.APIError):
-#         return result
-#     if isinstance(exc.status, str) and exc.status in _RPC_CODES:
-#         result["provider_code"] = exc.status
-#     payload = exc.details if isinstance(exc.details, dict) else {}
-#     error = payload.get("error", payload)
-#     details = error.get("details") if isinstance(error, dict) else None
-#     for item in details if isinstance(details, list) else ():
-#         if not isinstance(item, dict):
-#             continue
-#         if item.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo":
-#             value = item.get("reason")
-#             if isinstance(value, str) and value in _ERROR_REASONS:
-#                 result["provider_reason"] = value
-#         if item.get("@type") != "type.googleapis.com/google.rpc.BadRequest":
-#             continue
-#         violations = item.get("fieldViolations", [])
-#         for violation in violations if isinstance(violations, list) else ():
-#             path = violation.get("field") if isinstance(violation, dict) else None
-#             if not isinstance(path, str) or len(path) > 256:
-#                 continue
-#             names = re.sub(r"\[[0-9]{1,3}\]", "", path).split(".")
-#             if all(name in _FIELD_NAMES for name in names) and len(result["field_violations"]) < 16:
-#                 result["field_violations"].append(path)
-#     return result
-
-
-
 def gemini_failure_details(exc):
     reason, _ = provider_failure(exc)
     result = {
@@ -150,8 +118,6 @@ def gemini_failure_details(exc):
                 result["field_violations"].append(path)
 
     return result
-
-
 
 
 def remaining_budget():

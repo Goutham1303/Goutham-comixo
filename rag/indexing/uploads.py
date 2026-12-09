@@ -3,11 +3,18 @@
 from collections import Counter
 from dataclasses import asdict, dataclass
 from functools import cached_property
+from itertools import batched
 from threading import Lock
 
 from qdrant_client import models
 
-from rag.indexing.inputs import IndexContract, IndexingError, point_id
+from rag.indexing.inputs import (
+    HASH,
+    PAYLOAD_FIELDS,
+    IndexContract,
+    IndexingError,
+    point_id,
+)
 from rag.indexing.providers import provider_call
 from rag.indexing.publish import check_vector_schema, insert_missing, inventory
 from rag.ingestion.chunk import fingerprint
@@ -85,6 +92,46 @@ class UploadIndex:
             report = {"gemini_embedding_calls": Counter(), "points_in_completed_upsert_batches": 0}
             insert_missing(plan, self.qdrant, self.gemini, expected, seen, report, self.retries)
             inventory(plan, self.qdrant, expected, self.retries, require_complete=True, scope=scope)
+        return plan
+
+    def restore(self, doc_id, chunk_ids, index_fingerprint):
+        """Read the complete registered chunk set or treat it as a cache miss."""
+        if not chunk_ids or len(set(chunk_ids)) != len(chunk_ids) or any(not HASH.fullmatch(key) for key in chunk_ids):
+            return None
+        points = {point_id(key): key for key in chunk_ids}
+        if not provider_call("Qdrant check Studio uploads collection", lambda: self.qdrant.collection_exists(
+            UPLOADS_COLLECTION,
+        ), self.retries):
+            return None
+
+        info = provider_call("Qdrant verify Studio uploads collection", lambda: self.qdrant.get_collection(
+            UPLOADS_COLLECTION,
+        ), self.retries)
+        check_vector_schema(info.config, self.contract)
+        if (info.config.metadata or {}).get(OWNERSHIP) != fingerprint(asdict(self.contract)):
+            return None
+
+        chunks = {}
+        for batch in batched(points, 64):
+            hits = provider_call("Qdrant read registered upload chunks", lambda batch=batch: self.qdrant.retrieve(
+                UPLOADS_COLLECTION, ids=list(batch), with_payload=True, with_vectors=False,
+                consistency=models.ReadConsistencyType.ALL,
+            ), self.retries)
+            for hit in hits:
+                payload = hit.payload
+                key = points.get(str(hit.id))
+                if (
+                    key is None or key in chunks or not isinstance(payload, dict)
+                    or payload.get("chunk_id") != key or payload.get("doc_id") != doc_id
+                    or payload.get("index_fingerprint") != index_fingerprint
+                    or any(field not in payload for field in PAYLOAD_FIELDS)
+                ):
+                    return None
+                chunks[key] = {field: payload[field] for field in PAYLOAD_FIELDS}
+        if len(chunks) != len(points):
+            return None
+        plan = UploadPlan(doc_id, tuple(chunks[key] for key in chunk_ids), self.contract)
+        return plan.chunks if plan.index_fingerprint == index_fingerprint else None
 
     def retriever(self, doc_id, rows):
         plan = UploadPlan(doc_id, rows, self.contract)

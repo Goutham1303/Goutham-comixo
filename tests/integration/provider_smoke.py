@@ -3,14 +3,13 @@
 import logging
 import math
 import warnings
-from pathlib import Path
 from urllib.parse import quote
 
 import httpx
-from dotenv import dotenv_values
+
+from rag.indexing.inputs import ENV_PATH, IndexingError, read_environment
 
 
-ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 PASSAGE = "In the fictional town of Alder Bay, the library opens at 9 a.m."
 DIMENSIONS = 768
@@ -154,11 +153,10 @@ def main():
     logging.disable(logging.CRITICAL)
     warnings.simplefilter("ignore")
     try:
-        with ENV_FILE.open(encoding="utf-8-sig") as env_stream:
-            env = dotenv_values(stream=env_stream, interpolate=False)
-    except (OSError, UnicodeError):
+        env = read_environment(ENV_PATH)
+    except IndexingError:
         print("FAIL configuration - could not read the project .env")
-        env = {}
+        return 1
 
     if env.get("APP_ENV", "dev") != "dev":
         print("FAIL configuration - APP_ENV must be dev")
@@ -166,12 +164,20 @@ def main():
 
     try:
         timeout = int(env.get("REQUEST_TIMEOUT_SECONDS") or "30")
-        if timeout < 1:
+        if not 1 <= timeout <= 120:
             raise ValueError
     except ValueError:
-        print("FAIL configuration - REQUEST_TIMEOUT_SECONDS must be a positive integer")
+        print("FAIL configuration - REQUEST_TIMEOUT_SECONDS must be between 1 and 120")
         return 1
 
+    env.setdefault("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+    env.setdefault("EMBEDDING_DIMENSIONS", str(DIMENSIONS))
+    env.setdefault("VOYAGE_RERANK_MODEL", "rerank-3-lite")
+    optional_settings = {
+        "Voyage reranking": ("VOYAGE_API_KEY",),
+        "Neon pooled SELECT 1": ("DATABASE_URL",),
+        "Langfuse authentication": ("LANGFUSE_BASE_URL", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"),
+    }
     with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as http:
         checks = [
             ("Gemini generation", check_generation, http, ("GEMINI_API_KEY", "GEMINI_GENERATION_MODEL")),
@@ -185,7 +191,12 @@ def main():
             ("Langfuse authentication", check_langfuse, http,
              ("LANGFUSE_BASE_URL", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")),
         ]
-        results = [run_check(name, check, client, env, keys) for name, check, client, keys in checks]
+        results = []
+        for name, check, client, keys in checks:
+            if name in optional_settings and not any(env.get(key) for key in optional_settings[name]):
+                print(f"SKIP {name} - optional settings are absent")
+                continue
+            results.append(run_check(name, check, client, env, keys))
 
     return 0 if all(results) else 1
 

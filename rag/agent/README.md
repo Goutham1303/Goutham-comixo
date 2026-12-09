@@ -4,7 +4,7 @@ Run the local FastAPI endpoint for document-grounded chat, continue a conversati
 
 ## Prerequisites
 
-Run the commands from the repository root in Windows PowerShell with a Python 3.12 virtual environment. Configure your development services in a local `.env` and prepare the pinned Cookr corpus using the [development indexing guide](../indexing/README.md).
+Run the commands from the repository root in Windows PowerShell with a Python 3.12 virtual environment. Use [`.env.example`](../../.env.example) to configure development services in a local `.env` or supply the same settings through the server process environment. Process settings take precedence. Prepare the pinned Cookr corpus using the [development indexing guide](../indexing/README.md).
 
 ```powershell
 .\.venv\Scripts\uv.exe sync --locked --extra dev --extra eval --extra index
@@ -17,23 +17,21 @@ The first authenticated request initializes the service and verifies the develop
 
 ## Start the API and send a question
 
-In the first terminal, generate a development token and start Uvicorn:
+Run Uvicorn as a child process so the server and the test request can share the token without displaying it.
 
 ```powershell
 $env:COOKR_DEV_AUTH_TOKEN = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
-Write-Host "Local development token: $env:COOKR_DEV_AUTH_TOKEN"
-.\.venv\Scripts\python.exe -m uvicorn rag.api.main:app --host 127.0.0.1 --port 8000
+$python = (Resolve-Path '.\.venv\Scripts\python.exe').Path
+$server = Start-Process -FilePath $python -ArgumentList '-m','uvicorn','rag.api.main:app','--host','127.0.0.1','--port','8000' -PassThru
 ```
 
-In a second PowerShell terminal at the repository root, check liveness, then enter the token from the first terminal:
+Once the API has started, run the following in the same PowerShell session.
 
 ```powershell
 Invoke-RestMethod 'http://127.0.0.1:8000/health/live'
-
 $uri = 'http://127.0.0.1:8000/v1/chat'
-$token = Read-Host 'Paste the local development token'
 $headers = @{
-    Authorization = "Bearer $token"
+    Authorization = "Bearer $env:COOKR_DEV_AUTH_TOKEN"
     'Idempotency-Key' = [guid]::NewGuid().ToString()
 }
 
@@ -54,7 +52,7 @@ $follow = Invoke-RestMethod -Uri $uri -Method Post -Headers $headers -ContentTyp
 $follow | ConvertTo-Json -Depth 8
 ```
 
-If a response is lost, replay the same request body with the same idempotency key. Once a turn has committed, the API can return the saved response. Keep the development token local and out of Git.
+If a response is lost, replay the same request body with the same idempotency key. Once a turn has committed, the API can return the saved response. Keep the development token local and out of Git. Stop the demo server with `Stop-Process -Id $server.Id`.
 
 ## Request and response contract
 
@@ -81,7 +79,8 @@ The graph treats retrieved text and conversation history as data. Conversation h
 
 | Setting | Purpose |
 | --- | --- |
-| `REQUEST_TIMEOUT_SECONDS` | Default deadline for an entire request. Use `CHAT_DEADLINE_SECONDS` to override it in the local process. |
+| `CHAT_DEADLINE_SECONDS` | Overall chat deadline. |
+| `REQUEST_TIMEOUT_SECONDS` | Indexing and retrieval request timeout. Also used as the chat deadline when `CHAT_DEADLINE_SECONDS` is unset. |
 | `CHAT_PROVIDER_TIMEOUT_SECONDS` | Maximum time per provider attempt. |
 | `GRAPH_RECURSION_LIMIT` | Maximum graph execution depth. |
 | `PROVIDER_MAX_RETRIES` | Transport retry budget, independent of query rewrite and draft repair. |
@@ -125,10 +124,12 @@ Production use requires application identity integration, an approved retention 
 
 Set `TRACE_CONTENT=true` in the repository's local `.env` and restart the service. Ask a new question, then open the trace's **Preview** tab. The `retrieve` observation shows the search query and selected chunks with their evidence IDs and source locations. Model observations show stage instructions, inputs, and parsed outputs. OpenRouter observations also show the returned assistant text before validation. In `verify`, compare each claim and quote in the input with the corresponding entry in the output's `supported` list.
 
-This option exports question text, relevant conversation history, retrieved passages, prompts, and answers to the configured development Langfuse project. Use it with documents and questions approved for that project. Omit the setting or set it to `false` to keep traces metadata-only.
+This option exports question text, relevant conversation history, retrieved passages, prompts, and answers to the configured development Langfuse project. Use it with documents and questions approved for that project. Omit the setting or set it to `false` to keep traces metadata-only. Keep `TRACE_CONTENT=false` on deployed instances.
 
 
 ### Use a different company document in Cloud Studio
+
+Studio flags such as `COOKR_STUDIO_WARM_NEON` and `COOKR_STUDIO_SKIP_PARTIAL_REWRITE` use `1` to enable them. Set them in the process environment or local `.env`.
 
 Add an entry to `COOKR_STUDIO_COMPANIES` in the repository's local `.env`. The setting is a JSON object mapping a document's lowercase SHA-256 digest to its company name. Use `Get-FileHash .\company.pdf -Algorithm SHA256` in PowerShell and convert the returned hash to lowercase.
 

@@ -1,9 +1,9 @@
 """Local Studio entry point for the cloud-backed Cookr meeting demo."""
 
+import asyncio
 import hashlib
 import json
 import logging
-import os
 import re
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -15,8 +15,9 @@ from time import perf_counter
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from psycopg import Error as PostgresError
 from psycopg.conninfo import conninfo_to_dict
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -26,6 +27,7 @@ from cookr_studio.documents import (
     ExtractedDocument,
     extract_markdown,
     extract_pdf,
+    pipeline_fingerprint,
 )
 from cookr_studio.search import DocumentSearch, tokens
 from evals.validate import MANIFEST_PATH
@@ -47,6 +49,7 @@ from rag.indexing.inputs import (
 )
 from rag.indexing.uploads import UPLOADS_COLLECTION
 from rag.storage.chat import PostgresThreads
+from rag.storage.uploads import PostgresUploadRegistry, ReadyUpload
 
 STATIC = Path(__file__).resolve().with_name("static")
 PDF_NAME = "Cookr_Detailed_Website_Knowledge_Base.pdf"
@@ -57,6 +60,16 @@ DEV_COLLECTION = (
 )
 LOG = logging.getLogger(__name__)
 MODEL_STAGES = {"resolve", "assess", "rewrite", "generate", "assess_generate", "validate", "verify"}
+CHAT_PROGRESS = {
+    "resolve": "Checking your request…",
+    "scope": "Checking your request…",
+    "retrieve": "Searching the document…",
+    "assess": "Reviewing the evidence…",
+    "rewrite": "Refining the search…",
+    "generate": "Drafting the answer…",
+    "assess_generate": "Drafting from the evidence…",
+    "validate": "Checking the answer against the sources…",
+}
 DELIVERY_ROLE = "delivery-role"
 DELIVERY_ALIASES = re.compile(r"\b(?:drivers?|riders?|delivery[\s-]+partners?)(?:['’]s)?\b", re.IGNORECASE)
 COVERAGE_ALIASES = re.compile(r"\bcovers?\b", re.IGNORECASE)
@@ -134,6 +147,7 @@ class StudioDocument:
     status: str
     extracted: ExtractedDocument | None = None
     company_name: str | None = None
+    content_sha256: str | None = None
 
     def describe(self):
         return {
@@ -148,11 +162,9 @@ class StudioDocument:
         return UPLOADS_COLLECTION if self.extracted else DEV_COLLECTION
 
 
-def company_names_by_digest():
+def company_names_by_digest(settings):
     key = "COOKR_STUDIO_COMPANIES"
-    raw = os.getenv(key)
-    if raw is None:
-        raw = read_environment(ENV_PATH).get(key)
+    raw = settings.get(key)
     if not raw:
         return {}
     try:
@@ -169,12 +181,14 @@ def company_names_by_digest():
     return {digest: name.strip() for digest, name in companies.items()}
 
 
-def create_app(service_factory=live_service) -> FastAPI:
-    companies = company_names_by_digest()
-    combined_answer = os.getenv("COOKR_STUDIO_COMBINED_ANSWER") == "1"
-    skip_partial_rewrite = os.getenv("COOKR_STUDIO_SKIP_PARTIAL_REWRITE") == "1"
-    warm_neon = os.getenv("COOKR_STUDIO_WARM_NEON") == "1"
-    secondary_model = os.getenv("COOKR_STUDIO_SECONDARY_MODEL", "").strip()
+def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI:
+    settings = read_environment(ENV_PATH)
+    registry = PostgresUploadRegistry(settings) if upload_registry is None else upload_registry
+    companies = company_names_by_digest(settings)
+    combined_answer = settings.get("COOKR_STUDIO_COMBINED_ANSWER") == "1"
+    skip_partial_rewrite = settings.get("COOKR_STUDIO_SKIP_PARTIAL_REWRITE") == "1"
+    warm_neon = settings.get("COOKR_STUDIO_WARM_NEON") == "1"
+    secondary_model = (settings.get("COOKR_STUDIO_SECONDARY_MODEL") or "").strip()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -184,6 +198,7 @@ def create_app(service_factory=live_service) -> FastAPI:
             app.state.setup_lock = Lock()
             app.state.documents = {}
             app.state.documents_lock = Lock()
+            app.state.chat_tasks = set()
             if warm_neon:
                 started = perf_counter()
                 try:
@@ -192,7 +207,11 @@ def create_app(service_factory=live_service) -> FastAPI:
                     raise RuntimeError("Cookr Studio warm startup failed. Check the development service settings.") from None
                 finally:
                     print(f"[Cookr timing] studio_startup={(perf_counter() - started) * 1000:.0f}ms", flush=True)
-            yield
+            try:
+                yield
+            finally:
+                if app.state.chat_tasks:
+                    await asyncio.gather(*app.state.chat_tasks, return_exceptions=True)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
@@ -235,13 +254,41 @@ def create_app(service_factory=live_service) -> FastAPI:
                 raise HTTPException(409, "Wait for the selected document to finish indexing.")
             return document
 
-    def index_document(document):
+    def restore_upload(document_id, digest, filename, pipeline):
         try:
-            cloud_service().uploads.index(str(document.id), document.extracted.rows)
+            cached = registry.get(document_id)
+            if (
+                cached is None or cached.content_sha256 != digest or cached.filename != filename
+                or cached.pipeline_fingerprint != pipeline or cached.collection != UPLOADS_COLLECTION
+            ):
+                return None
+            rows = cloud_service().uploads.restore(str(document_id), cached.chunk_ids, cached.index_fingerprint)
+        except (ChatError, HTTPException, IndexingError, PostgresError) as exc:
+            LOG.warning("Studio upload registry lookup unavailable (%s)", type(exc).__name__)
+            return None
+        if rows is None or any(row["source_filename"] != filename or row["pipeline_fingerprint"] != pipeline
+                               for row in rows):
+            return None
+        return ExtractedDocument(rows, cached.pages, cached.skipped)
+
+    def index_document(document):
+        extracted = document.extracted
+        try:
+            plan = cloud_service().uploads.index(str(document.id), extracted.rows)
             status = "Ready"
         except Exception as exc:
             LOG.warning("Studio upload indexing failed (%s)", type(exc).__name__)
             status = "Failed"
+        else:
+            record = ReadyUpload(
+                document.id, document.content_sha256, document.filename, extracted.rows[0]["pipeline_fingerprint"],
+                plan.collection, plan.index_fingerprint, [row["chunk_id"] for row in extracted.rows],
+                extracted.pages, extracted.skipped,
+            )
+            try:
+                registry.save(record)
+            except (ChatError, PostgresError) as exc:
+                LOG.warning("Studio upload registry write unavailable (%s)", type(exc).__name__)
         with app.state.documents_lock:
             document.status = status
 
@@ -313,15 +360,20 @@ def create_app(service_factory=live_service) -> FastAPI:
                 existing = app.state.documents.get(document_id)
                 if existing is not None:
                     return existing.describe()
-            extract = extract_pdf if suffix == ".pdf" else extract_markdown
-            try:
-                extracted = await run_in_threadpool(extract, bytes(body), filename, document_id)
-            except ValueError as exc:
-                raise HTTPException(422, str(exc)) from None
-            document = StudioDocument(document_id, filename, "Indexing", extracted, company_name=companies.get(digest))
+            kind = "pdf" if suffix == ".pdf" else "markdown"
+            extracted = await run_in_threadpool(restore_upload, document_id, digest, filename, pipeline_fingerprint(kind))
+            status = "Ready"
+            if extracted is None:
+                extract = extract_pdf if kind == "pdf" else extract_markdown
+                try:
+                    extracted = await run_in_threadpool(extract, bytes(body), filename, document_id)
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from None
+                status = "Indexing"
+            document = StudioDocument(document_id, filename, status, extracted, companies.get(digest), digest)
         with app.state.documents_lock:
             existing = app.state.documents.setdefault(document.id, document)
-            if existing is document and document.extracted is not None:
+            if existing is document and document.status == "Indexing":
                 background.add_task(index_document, document)
             return existing.describe()
 
@@ -343,21 +395,16 @@ def create_app(service_factory=live_service) -> FastAPI:
         background.add_task(index_document, document)
         return document.describe()
 
-    @app.post("/api/documents/{document_id}/chat")
-    def chat(
-        document_id: UUID,
-        payload: ChatRequest,
-        request: Request,
-        idempotency_key: UUID = Header(alias="Idempotency-Key"),
-    ):
-        require_studio(request)
-        document = get_document(document_id, require_ready=True)
+    def run_chat(document, payload, idempotency_key, *, on_stage=None):
+        document_id = document.id
         telemetry = {}
         started = perf_counter()
         try:
             service = cloud_service()
             started = perf_counter()
             options = {}
+            if on_stage is not None:
+                options["on_stage"] = on_stage
             if document.extracted:
                 options["company_name"] = document.company_name
                 options["retriever_factory"] = lambda: service.uploads.retriever(str(document_id), document.extracted.rows)
@@ -381,6 +428,72 @@ def create_app(service_factory=live_service) -> FastAPI:
         body = result.model_dump(mode="json")
         body["cloud"] = cloud_activity(service, result, telemetry, perf_counter() - started, document.collection)
         return body
+
+    @app.post("/api/documents/{document_id}/chat")
+    def chat(
+        document_id: UUID,
+        payload: ChatRequest,
+        request: Request,
+        idempotency_key: UUID = Header(alias="Idempotency-Key"),
+    ):
+        require_studio(request)
+        document = get_document(document_id, require_ready=True)
+        return run_chat(document, payload, idempotency_key)
+
+    @app.post("/api/documents/{document_id}/chat/stream")
+    async def stream_chat(
+        document_id: UUID,
+        payload: ChatRequest,
+        request: Request,
+        idempotency_key: UUID = Header(alias="Idempotency-Key"),
+    ):
+        require_studio(request)
+        document = get_document(document_id, require_ready=True)
+
+        async def events():
+            loop = asyncio.get_running_loop()
+            queue = asyncio.Queue()
+
+            def emit_stage(stage):
+                message = CHAT_PROGRESS.get(stage)
+                if message:
+                    loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", "message": message})
+
+            async def run_turn():
+                try:
+                    result = await run_in_threadpool(run_chat, document, payload, idempotency_key, on_stage=emit_stage)
+                    if isinstance(result, JSONResponse):
+                        event = {"type": "error", "data": json.loads(result.body)}
+                    else:
+                        event = {"type": "answer", "data": result}
+                except HTTPException as exc:
+                    event = {"type": "error", "data": {"detail": exc.detail}}
+                except Exception as exc:
+                    LOG.error("Studio stream failed (%s)", type(exc).__name__)
+                    event = {"type": "error", "data": {"detail": "Document chat is unavailable."}}
+                queue.put_nowait(event)
+
+            # Let a bounded turn finish and save its replay receipt even if the browser disconnects.
+            task = asyncio.create_task(run_turn())
+            app.state.chat_tasks.add(task)
+            task.add_done_callback(app.state.chat_tasks.discard)
+            yield json.dumps({"type": "progress", "message": "Starting chat…"}) + "\n"
+            last_message = None
+            while True:
+                event = await queue.get()
+                if event["type"] == "progress":
+                    if event["message"] == last_message:
+                        continue
+                    last_message = event["message"]
+                    yield json.dumps(event) + "\n"
+                else:
+                    yield json.dumps(event) + "\n"
+                    return
+
+        return StreamingResponse(
+            events(), media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @app.post("/api/documents/{document_id}/excerpts")
     def excerpts(document_id: UUID, payload: ChatRequest, request: Request):

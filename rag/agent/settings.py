@@ -1,6 +1,5 @@
 """Development chat configuration, with secrets kept out of diagnostics."""
 
-import os
 import re
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
@@ -11,6 +10,8 @@ from rag.agent.errors import ChatError
 from rag.indexing.inputs import ENV_PATH, read_environment
 
 GEMINI_MODEL_ID = re.compile(r"gemini-[A-Za-z0-9.-]{1,80}")
+OPENROUTER_MODEL_ID = re.compile(r"(?:google/gemini-[a-z0-9.-]*flash[a-z0-9.-]*|anthropic/claude-haiku-[a-z0-9.-]+)")
+CHAT_PROVIDERS = {"openai", "anthropic", "openrouter"}
 
 
 def config_error(detail):
@@ -53,71 +54,44 @@ class ChatSettings:
 
 
 def chat_settings(values, *, persistent):
-    generate = values.get("GEMINI_GENERATION_MODEL")
-    grade = values.get("GEMINI_GRADING_MODEL")
-    if any(not model or not GEMINI_MODEL_ID.fullmatch(model) for model in (generate, grade)):
-        raise config_error("Set GEMINI_GENERATION_MODEL and GEMINI_GRADING_MODEL in the local .env.")
+    generation_model = values.get("GEMINI_GENERATION_MODEL")
+    grading_model = values.get("GEMINI_GRADING_MODEL")
+    if any(not model or not GEMINI_MODEL_ID.fullmatch(model) for model in (generation_model, grading_model)):
+        raise config_error("Configure GEMINI_GENERATION_MODEL and GEMINI_GRADING_MODEL.")
     try:
-        deadline = int(os.getenv("CHAT_DEADLINE_SECONDS") or values.get("REQUEST_TIMEOUT_SECONDS", "30"))
-        timeout = int(os.getenv("CHAT_PROVIDER_TIMEOUT_SECONDS") or values.get("CHAT_PROVIDER_TIMEOUT_SECONDS", "12"))
+        deadline = int(values.get("CHAT_DEADLINE_SECONDS") or values.get("REQUEST_TIMEOUT_SECONDS", "30"))
+        timeout = int(values.get("CHAT_PROVIDER_TIMEOUT_SECONDS") or "12")
         recursion = int(values.get("GRAPH_RECURSION_LIMIT", "16"))
         retries = int(values.get("PROVIDER_MAX_RETRIES", "1"))
         if not (1 <= deadline <= 120 and 1 <= timeout <= 60 and 12 <= recursion <= 32 and 0 <= retries <= 3):
             raise ValueError
     except (ValueError, TypeError):
         raise config_error("Chat deadline, provider timeout, recursion limit or retry settings are out of range.") from None
-    return ChatSettings(generate, grade, min(timeout, deadline), deadline, recursion, retries,
+    return ChatSettings(generation_model, grading_model, min(timeout, deadline), deadline, recursion, retries,
                         direct_database(values) if persistent else None)
-
-OPENROUTER_MODEL_ID = re.compile(r"(?:google/gemini-[a-z0-9.-]*flash[a-z0-9.-]*|anthropic/claude-haiku-[a-z0-9.-]+)")
 
 
 def chat_provider_settings(values):
     provider = (values.get("CHAT_PROVIDER") or "gemini").strip().lower()
-
     if provider == "gemini":
         return provider, None, None
-
-    if provider == "anthropic":
-        key = (values.get("ANTHROPIC_API_KEY") or "").strip()
-        model = (values.get("ANTHROPIC_CHAT_MODEL") or "").strip()
-
-        if not key or not model:
-            raise ChatError(
-                "chat_provider_unconfigured",
-                503,
-                "Configure ANTHROPIC_API_KEY and ANTHROPIC_CHAT_MODEL.",
-            )
-
-        return provider, key, model
-
-    if provider == "openrouter":
-        key = (values.get("OPENROUTER_API_KEY") or "").strip()
-        model = (values.get("OPENROUTER_CHAT_MODEL") or "").strip()
-        if not key or not OPENROUTER_MODEL_ID.fullmatch(model):
-            raise config_error(
-                "Set OPENROUTER_API_KEY and OPENROUTER_CHAT_MODEL to an OpenRouter Gemini Flash or Claude Haiku model."
-            )
-        return provider, key, model
-
-    if provider != "openai":
+    if provider not in CHAT_PROVIDERS:
         raise ChatError(
-            "chat_provider_unconfigured",
-            503,
+            "chat_provider_unconfigured", 503,
             "CHAT_PROVIDER must be gemini, openai, anthropic or openrouter.",
         )
 
-    key = (values.get("OPENAI_API_KEY") or "").strip()
-    model = (values.get("OPENAI_CHAT_MODEL") or "").strip()
-
-    if not key or not model:
-        raise ChatError(
-            "chat_provider_unconfigured",
-            503,
-            "Configure OPENAI_API_KEY and OPENAI_CHAT_MODEL.",
+    api_key_setting = f"{provider.upper()}_API_KEY"
+    model_setting = f"{provider.upper()}_CHAT_MODEL"
+    api_key = (values.get(api_key_setting) or "").strip()
+    model_id = (values.get(model_setting) or "").strip()
+    if provider == "openrouter" and (not api_key or not OPENROUTER_MODEL_ID.fullmatch(model_id)):
+        raise config_error(
+            "Set OPENROUTER_API_KEY and OPENROUTER_CHAT_MODEL to an OpenRouter Gemini Flash or Claude Haiku model."
         )
-
-    return provider, key, model
+    if not api_key or not model_id:
+        raise ChatError("chat_provider_unconfigured", 503, f"Configure {api_key_setting} and {model_setting}.")
+    return provider, api_key, model_id
 
 
 def langfuse_settings(values):
