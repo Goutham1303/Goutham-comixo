@@ -2,6 +2,7 @@
 
 import math
 import re
+from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -14,18 +15,22 @@ from qdrant_client import QdrantClient
 from qdrant_client.common.client_exceptions import ResourceExhaustedResponse
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
+
 from rag.agent.errors import ChatError
 from rag.indexing.inputs import IndexingError
 
 TRANSIENT_STATUS = {408, 429, 500, 502, 503, 504, 529}
 MIN_RETRY_WINDOW_SECONDS = 1.0
-PROVIDER_GUARD = ContextVar("provider_guard", default=None)
+PROVIDER_GUARD: ContextVar[Callable[[], float] | None] = ContextVar(
+    "provider_guard", default=None
+)
 
 
 class ProviderError(IndexingError):
     def __init__(self, message, *, reason, retryable, attempts):
         super().__init__(message)
         self.reason, self.retryable, self.attempts = reason, retryable, attempts
+        self.retry_after: float | None = None
 
 
 def provider_failure(exc):
@@ -133,13 +138,19 @@ def retry_delay(exc):
             if isinstance(item, dict) and item.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
                 value = str(item.get("retryDelay", "")).removesuffix("s")
                 break
+    if value is None:
+        return None
+
     try:
         delay = float(value)
     except (ValueError, TypeError):
+        if not isinstance(value, str):
+            return None
         try:
             delay = (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
         except (ValueError, TypeError, AttributeError, OverflowError):
             return None
+
     return max(0, delay) if math.isfinite(delay) else None
 
 

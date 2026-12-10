@@ -36,7 +36,7 @@ from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError
 from rag.agent.gemini import Gemini
 from rag.agent.graph import corporate_financials
-from rag.agent.service import live_service, trace_id_for
+from rag.agent.service import live_service
 from rag.agent.settings import GEMINI_MODEL_ID
 from rag.indexing.inputs import (
     ENV_PATH,
@@ -156,10 +156,6 @@ class StudioDocument:
             "skipped": self.extracted.skipped if self.extracted else 0,
         }
 
-    @property
-    def collection(self):
-        return UPLOADS_COLLECTION if self.extracted else DEV_COLLECTION
-
 
 def company_names_by_digest(settings):
     key = "COOKR_STUDIO_COMPANIES"
@@ -231,8 +227,11 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
                         )
                     if not isinstance(service.threads, PostgresThreads):
                         raise HTTPException(503, "The demo requires the persistent Postgres chat store.")
-                    hosts = conninfo_to_dict(service.threads.pool.conninfo).get("host", "").split(",")
-                    if not all(host.lower().rstrip(".").endswith(".neon.tech") for host in hosts):
+                    host_value = conninfo_to_dict(service.threads.pool.conninfo).get("host")
+                    if not isinstance(host_value, str) or not all(
+                        host.lower().rstrip(".").endswith(".neon.tech")
+                        for host in host_value.split(",")
+                    ):
                         raise HTTPException(503, "Configure the development Neon database in the repository .env.")
                     if service.collection != DEV_COLLECTION:
                         raise HTTPException(503, "The active Qdrant index differs from the meeting demo index.")
@@ -295,8 +294,7 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
     def home():
         html = (STATIC / "index.html").read_text(encoding="utf-8")
         return (
-            html.replace("/assets/studio.js", "/cloud-studio.js")
-            .replace("</head>", '<link rel="stylesheet" href="/cloud-studio.css">\n</head>')
+            html.replace("</head>", '<link rel="stylesheet" href="/cloud-studio.css">\n</head>')
             .replace("<body>", '<body data-cloud-studio="true">')
             .replace("Local workspace", "Cloud-backed demo")
             .replace("<title>Cookr · Document Studio</title>", "<title>Document Studio</title>")
@@ -316,23 +314,9 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
             )
         )
 
-    @app.get("/cloud-studio.js")
-    def cloud_script():
-        source = (STATIC / "studio.js").read_text(encoding="utf-8")
-        hook = '    addMessage("assistant", answer.text, answer.citations);'
-        if source.count(hook) != 1:
-            raise HTTPException(500, "Use the original Cookr Studio static assets with this demo.")
-        source = source.replace(hook, """
-    const message = addMessage("assistant", answer.text, answer.citations);
-    if (answer.cloud) renderCloudActivity(message, answer.cloud);
-    transcript.scrollTop = transcript.scrollHeight;
-""")
-        return Response(source + ANALYTICS_JS, media_type="text/javascript",
-                        headers={"Cache-Control": "no-cache"})
-
     @app.get("/cloud-studio.css")
     def cloud_styles():
-        return Response(ANALYTICS_CSS, media_type="text/css", headers={"Cache-Control": "no-cache"})
+        return Response(EXCERPT_CSS, media_type="text/css", headers={"Cache-Control": "no-cache"})
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon():
@@ -397,10 +381,8 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
     def run_chat(document, payload, idempotency_key, *, on_stage=None):
         document_id = document.id
         telemetry = {}
-        started = perf_counter()
         try:
             service = cloud_service()
-            started = perf_counter()
             options = {}
             if on_stage is not None:
                 options["on_stage"] = on_stage
@@ -413,7 +395,7 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
             )
         except ChatError as exc:
             return JSONResponse(
-                cloud_error(exc, idempotency_key, telemetry, perf_counter() - started),
+                cloud_error(exc, idempotency_key, telemetry),
                 status_code=exc.status,
                 headers={"Cache-Control": "no-store"},
             )
@@ -424,9 +406,7 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
         except Exception as exc:
             LOG.error("Cloud demo request failed (%s)", type(exc).__name__)
             raise HTTPException(503, "Document chat is unavailable.") from None
-        body = result.model_dump(mode="json")
-        body["cloud"] = cloud_activity(service, result, telemetry, perf_counter() - started, document.collection)
-        return body
+        return result.model_dump(mode="json")
 
     @app.post("/api/documents/{document_id}/chat")
     def chat(
@@ -462,7 +442,7 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
                 try:
                     result = await run_in_threadpool(run_chat, document, payload, idempotency_key, on_stage=emit_stage)
                     if isinstance(result, JSONResponse):
-                        event = {"type": "error", "data": json.loads(result.body)}
+                        event = {"type": "error", "data": json.loads(bytes(result.body))}
                     else:
                         event = {"type": "answer", "data": result}
                 except HTTPException as exc:
@@ -515,7 +495,7 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
     return app
 
 
-def cloud_error(exc, request_id, telemetry, seconds):
+def cloud_error(exc, request_id, telemetry):
     provider = getattr(exc, "provider_diagnostic", None) or {}
     stage = telemetry.get("failed_stage") or provider.get("stage")
     trace_id = getattr(exc, "trace_id", None)
@@ -531,9 +511,8 @@ def cloud_error(exc, request_id, telemetry, seconds):
         "request_id": str(request_id),
         "trace_id": trace_id,
         "failed_stage": stage,
-        "elapsed_seconds": round(seconds, 2),
     }
-    for key in ("node_ms", "transport_retries", "embedding_attempts", "qdrant_search_attempts"):
+    for key in ("transport_retries", "embedding_attempts", "qdrant_search_attempts"):
         if key in telemetry:
             body[key] = telemetry[key]
 
@@ -573,100 +552,7 @@ def cloud_error(exc, request_id, telemetry, seconds):
     return body
 
 
-def cloud_activity(service, result, telemetry, seconds, collection):
-    text_provider = "OpenRouter" if isinstance(service.model, OpenRouterChat) else "Gemini"
-    return {
-        "seconds": round(seconds, 2),
-        "text_provider": text_provider,
-        "replayed": not telemetry,
-        "model_calls": [
-            {key: call[key] for key in ("stage", "model", "attempts")}
-            for call in telemetry.get("model_calls", [])
-            if call["attempts"] > 0
-        ],
-        "embedding_model": telemetry.get("embedding_model"),
-        "embedding_attempts": telemetry.get("embedding_attempts"),
-        "qdrant_search_attempts": telemetry.get("qdrant_search_attempts"),
-        "collection": collection,
-        "thread_id": str(result.thread_id),
-        "trace_id": trace_id_for(result.request_id, result.thread_id),
-    }
-
-
-ANALYTICS_JS = """
-function renderCloudActivity(message, activity) {
-  const panel = document.createElement("details");
-  panel.className = "cloud-activity";
-  panel.open = true;
-
-  const title = document.createElement("summary");
-  title.textContent = activity.replayed
-    ? "Cloud activity · Saved response"
-    : "Cloud activity · " + activity.seconds.toFixed(2) + " s";
-  panel.append(title);
-
-  const grid = document.createElement("dl");
-  grid.className = "cloud-grid";
-
-  function card(label, lines, idLabel, id) {
-    const item = document.createElement("div");
-    const heading = document.createElement("dt");
-    heading.textContent = label;
-    const body = document.createElement("dd");
-    for (const line of lines) {
-      const row = document.createElement("div");
-      row.textContent = line;
-      body.append(row);
-    }
-    if (id) {
-      const copy = document.createElement("button");
-      copy.type = "button";
-      copy.textContent = "Copy " + idLabel;
-      copy.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(id);
-          copy.textContent = "Copied";
-        } catch {
-          copy.textContent = id;
-        }
-      });
-      body.append(copy);
-    }
-    item.append(heading, body);
-    grid.append(item);
-  }
-
-  const models = new Map();
-  for (const call of activity.model_calls) {
-    if (!models.has(call.model)) models.set(call.model, new Set());
-    models.get(call.model).add(call.stage);
-  }
-  const modelLines = Array.from(models, ([model, stages]) => (
-    model + " · " + Array.from(stages).join(", ")
-  ));
-  card(activity.text_provider ?? "Gemini", modelLines.length
-    ? modelLines
-    : [activity.replayed ? "Saved response reused" : "No model call recorded"]);
-
-  card("Gemini embeddings", [
-    activity.embedding_attempts > 0
-      ? activity.embedding_model + " · " + activity.embedding_attempts + " attempt(s)"
-      : "No embedding call recorded",
-  ]);
-  card("Qdrant Cloud", [
-    activity.replayed ? "Saved response reused" : (activity.qdrant_search_attempts ?? 0) + " search attempt(s)",
-    activity.collection,
-  ]);
-  card("Neon", ["Conversation checkpoint · " + activity.thread_id.slice(0, 8)],
-       "thread ID", activity.thread_id);
-  card("Langfuse", ["Development trace · " + activity.trace_id.slice(0, 8)],
-       "trace ID", activity.trace_id);
-  panel.append(grid);
-  message.append(panel);
-}
-"""
-
-ANALYTICS_CSS = """
+EXCERPT_CSS = """
 .message.failed {
   padding: 16px 18px;
   border: 1px solid var(--line);
@@ -695,39 +581,6 @@ ANALYTICS_CSS = """
   padding: 6px 9px;
   font-size: 12px;
   background: #f1f5e8;
-}
-.cloud-activity {
-  margin-top: 1rem;
-  border-top: 1px solid #cddbd2;
-  padding-top: .75rem;
-  color: #21493f;
-  font-size: .875rem;
-  white-space: normal;
-}
-.cloud-activity summary { cursor: pointer; font-weight: 650; }
-.cloud-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
-  gap: .5rem;
-  margin: .7rem 0 0;
-}
-.cloud-grid > div {
-  background: #f4faf5;
-  border: 1px solid #d9e6da;
-  padding: .65rem .75rem;
-  border-radius: 10px;
-  overflow-wrap: anywhere;
-}
-.cloud-grid dt { font-weight: 650; margin-bottom: .25rem; }
-.cloud-grid dd { margin: 0; }
-.cloud-grid button {
-  margin-top: .4rem;
-  padding: .2rem .45rem;
-  border: 1px solid #a9c2af;
-  border-radius: 5px;
-  background: #fff;
-  color: #21493f;
-  cursor: pointer;
 }
 """
 

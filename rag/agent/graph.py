@@ -6,7 +6,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from time import monotonic, perf_counter, time_ns
-from typing import TypedDict
+from typing import Any, Protocol, TypedDict, TypeVar
+from pydantic import BaseModel
 from uuid import UUID, uuid4
 
 from langgraph.graph import END, START, StateGraph
@@ -36,25 +37,64 @@ from rag.retrieval.search import RankedChunk
 
 ABSTAIN = "The Cookr reference does not provide enough verified information to answer this request."
 OUTSIDE_SCOPE = "This assistant can help with questions about the selected company and its services."
+DOCUMENT_OUTSIDE_SCOPE = "This assistant can help with questions about the selected document."
 RESTRICTED_FINANCIALS = "Corporate financial figures are outside the scope of this service."
 COVERAGE_FAILURE = "All draft claims were supported, but the draft omitted at least one supported assessment fact."
 FINANCIAL_TERMS = r"(?:revenues?|turnover|profits?|net income|valuation|funding|financial performance)"
+PERIOD_REVENUE = r"\b(?:annual|yearly)\s+revenues?\b"
+WORKER = r"(?:drivers?|riders?|workers?|couriers?|(?:delivery|service)\s+partners?)"
+WORKER_REVENUE = re.compile(
+    rf"\b{WORKER}(?:['’]s?)?\s+{PERIOD_REVENUE}"
+    rf"|{PERIOD_REVENUE}\s+(?:(?:of|for|do|does|can)\s+)(?:(?:the|an?)\s+)?{WORKER}\b",
+    re.IGNORECASE,
+)
+ANNUAL_REVENUE = re.compile(PERIOD_REVENUE, re.IGNORECASE)
 
 
 @cache
-def corporate_financials(company_name):
-    company = re.escape(company_name)
+def corporate_financials(company_name=None):
+    subjects = ["company"]
+    if company_name:
+        subjects.append(re.escape(company_name))
+    company = "|".join(subjects)
     return re.compile(
-        rf"(?:\b(?:{company}(?:['’]s)?|(?:the )?company(?:['’]s)?|corporate)\s+"
+        rf"(?:\b(?:(?:{company})(?:['’]s)?|corporate)\s+"
         rf"(?:(?:annual|yearly|total|gross|net|operating|reported|estimated|company)\s+){{0,3}}{FINANCIAL_TERMS}\b"
-        rf"|\b{FINANCIAL_TERMS}\s+(?:of|for)\s+(?:the\s+)?(?:{company}|company)(?!\w))",
+        rf"|\b{FINANCIAL_TERMS}\s+(?:of|for)\s+(?:the\s+)?(?:{company})(?!\w))",
         re.IGNORECASE,
     )
 
 
+def has_restricted_financials(text, company_name):
+    return bool(
+        corporate_financials(company_name).search(text)
+        or ANNUAL_REVENUE.search(WORKER_REVENUE.sub(" ", text))
+    )
+
+ModelResponse = TypeVar("ModelResponse", bound=BaseModel)
+
+
+class ChatModel(Protocol):
+    def ask(
+        self,
+        stage: str,
+        instruction: str,
+        schema: type[ModelResponse],
+        data: dict[str, Any],
+        turn: "Turn",
+        /,
+    ) -> ModelResponse: ...
+
+
+class TraceObservations(Protocol):
+    def start_call(self, index: int, metadata: dict, /) -> None: ...
+    def finish_call(self, end_time: int, /) -> None: ...
+    def start_retrieval(self) -> Any: ...
+    def finish_retrieval(self, retrieval: Any, content: Any, /) -> None: ...
+
 @dataclass
 class Turn:
-    model: object
+    model: ChatModel
     retriever: object
     request_id: UUID
     thread_id: UUID
@@ -71,7 +111,7 @@ class Turn:
     debug_calls: dict | None = field(default=None, repr=False)
     debug_retrievals: list = field(default_factory=list, repr=False)
 
-    trace_observations: object = field(default=None, repr=False)
+    trace_observations: TraceObservations | None = field(default=None, repr=False)
     on_stage: Callable[[str], None] | None = field(default=None, repr=False)
 
     def record_call(self, metadata):
@@ -89,7 +129,7 @@ class Turn:
     def ask(self, stage, instruction, schema, data):
         self.guard()
         rules = prompts.UPLOAD_RULES if self.uploaded_document else prompts.RULES
-        if self.scoped_company is not None and stage in {
+        if self.scope_enabled and stage in {
             "assess", "assess_generate", "rewrite", "generate", "verify"
         }:
             instruction += prompts.SCOPE_EVIDENCE
@@ -120,9 +160,11 @@ class Turn:
         return getattr(self.retriever, "doc_id", None) is not None
 
     @property
+    def scope_enabled(self):
+        return self.enforce_scope or self.uploaded_document
+
+    @property
     def scoped_company(self):
-        if not self.enforce_scope:
-            return None
         return self.company_name or (None if self.uploaded_document else "Cookr")
 
     @property
@@ -131,10 +173,11 @@ class Turn:
 
     @property
     def partial_answer_reserve(self):
-        if not self.minimum_attempt_seconds:
+        minimum = self.minimum_attempt_seconds
+        if not minimum:
             return 0
-        # Reserve one full configured attempt each for generation and verification.
-        return 2 * max(self.model.timeout, self.minimum_attempt_seconds)
+        timeout = getattr(self.model, "timeout", minimum)
+        return 2 * max(timeout, minimum)
 
     def can_finish_partial(self):
         remaining = self.deadline - monotonic()
@@ -198,14 +241,23 @@ def resolve(state, turn):
 
 
 def scope(state, turn):
-    company = turn.scoped_company
-    if company is None:
+    if not turn.scope_enabled:
         return {}
-    decision = turn.ask("scope", prompts.SCOPE, ScopeDecision, {
-        "company_name": company, "question": state["question"], "resolved_query": state["query"],
-    })
+    company = turn.scoped_company
+    data = {"company_name": company, "question": state["question"], "resolved_query": state["query"]}
+    if turn.uploaded_document:
+        rows = getattr(turn.retriever, "chunks", {}).values()
+        first_row = next(iter(rows), {})
+        headings = dict.fromkeys(
+            heading[:120] for row in rows for heading in row["heading_path"]
+        )
+        data["document"] = {
+            "filename": first_row.get("source_filename"),
+            "headings": list(headings)[:12],
+        }
+    decision = turn.ask("scope", prompts.SCOPE, ScopeDecision, data)
     question = decision.in_scope_question.strip()
-    if corporate_financials(company).search(question):
+    if has_restricted_financials(question, company):
         # Fail closed if classification left an explicitly restricted ask in the query.
         decision = decision.model_copy(update={"restricted_financials": True, "in_scope_question": ""})
         question = ""
@@ -303,6 +355,7 @@ def assess(state, turn):
     earlier_partial = previous if state.get("rewritten") and previous and previous[0].outcome == "partial_answer" else None
     call_index = len(turn.calls)
     fallback_reason = None
+    assessment = None
     try:
         if earlier_partial:
             with turn.reserve_partial_answer_time():
@@ -322,6 +375,8 @@ def assess(state, turn):
         assessment = {"assessment": grade, "evidence": evidence}
         if len(turn.calls) > call_index:
             turn.calls[-1]["assessment_fallback_reason"] = fallback_reason
+    if assessment is None:
+        raise RuntimeError("Assessment completed without a result.")
     if diagnostic is not None:
         grade = assessment["assessment"]
         diagnostic["supported_parts"] = [
@@ -351,7 +406,7 @@ def rewrite(state, turn):
         if not partial or not recoverable_optional_failure(exc, turn) or not turn.can_finish_partial():
             raise
         return {"rewritten": True, "previous": None}
-    if turn.scoped_company is not None and corporate_financials(turn.scoped_company).search(proposed):
+    if turn.scope_enabled and has_restricted_financials(proposed, turn.scoped_company):
         return {"rewritten": True, "previous": None}
     previous = state["assessment"], state["evidence"]
     canonical = lambda text: re.findall(r"\w+", text.casefold())
@@ -403,8 +458,8 @@ def validate(state, turn):
             ],
         }
         turn.local_diagnostic.setdefault("drafts", []).append(draft_diagnostic)
-    if turn.scoped_company is not None and any(
-        corporate_financials(turn.scoped_company).search(claim.text) for claim in claims
+    if turn.scope_enabled and any(
+        has_restricted_financials(claim.text, turn.scoped_company) for claim in claims
     ):
         return {"valid": False, "validation_error": "Remove claims about corporate financial figures."}
     for claim in claims:
@@ -487,7 +542,7 @@ def finish(state, turn):
     if decision and decision.restricted_financials:
         notices.append(RESTRICTED_FINANCIALS)
     if decision and decision.outside_scope:
-        notices.append(OUTSIDE_SCOPE)
+        notices.append(OUTSIDE_SCOPE if turn.scoped_company else DOCUMENT_OUTSIDE_SCOPE)
     if decision and not state["question"]:
         outcome, text = "insufficient_evidence", "\n\n".join(notices)
     elif state.get("clarification"):
@@ -502,8 +557,8 @@ def finish(state, turn):
         text = "\n".join(claim.text.strip() for claim in claims)
         if outcome == "partial_answer":
             missing = state["assessment"].missing_details
-            if turn.scoped_company is not None:
-                missing = [detail for detail in missing if not corporate_financials(turn.scoped_company).search(detail)]
+            if turn.scope_enabled:
+                missing = [detail for detail in missing if not has_restricted_financials(detail, turn.scoped_company)]
             if missing:
                 text += "\n\n" + "\n".join(
                     f"The reference does not specify {detail.rstrip('.')}." for detail in missing
@@ -552,27 +607,43 @@ def after_retrieve(state):
 def measured(node):
     def invoke(state: State, runtime: Runtime[Turn]):
         turn = runtime.context
+        if turn is None:
+            raise RuntimeError("Graph node requires a Turn context.")
+
         turn.guard()
+        stage = node.__name__
         if turn.on_stage is not None:
-            turn.on_stage(node.__name__)
+            turn.on_stage(stage)
+
         began = perf_counter()
-        token = PROVIDER_GUARD.set(turn.guard)
         trace = turn.trace_observations
-        retrieval = trace.start_retrieval() if trace is not None and node.__name__ == "retrieve" else None
+        retrieval = None
         debug_count = len(turn.debug_retrievals)
+        token = PROVIDER_GUARD.set(turn.guard)
+
         try:
+            if trace is not None and stage == "retrieve":
+                retrieval = trace.start_retrieval()
+
             result = node(state, turn)
             turn.guard()
             return result
         except Exception:
-            turn.failed_stage = node.__name__
+            turn.failed_stage = stage
             raise
         finally:
             PROVIDER_GUARD.reset(token)
-            if retrieval is not None:
-                content = turn.debug_retrievals[debug_count] if len(turn.debug_retrievals) > debug_count else None
+            if trace is not None and retrieval is not None:
+                content = (
+                    turn.debug_retrievals[debug_count]
+                    if len(turn.debug_retrievals) > debug_count
+                    else None
+                )
                 trace.finish_retrieval(retrieval, content)
-            turn.timings.setdefault(node.__name__, []).append(round((perf_counter() - began) * 1000, 2))
+            turn.timings.setdefault(stage, []).append(
+                round((perf_counter() - began) * 1000, 2)
+            )
+
     return invoke
 
 
