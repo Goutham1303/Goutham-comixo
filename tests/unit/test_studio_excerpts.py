@@ -14,7 +14,7 @@ from cookr_studio import cloud_demo
 from cookr_studio.search import DocumentSearch
 from evals.validate import CORPUS_DIR
 from rag.agent.gemini import Gemini
-from rag.agent.service import ChatService
+from rag.agent.service import ChatService, trace_id_for
 from rag.storage.chat import MemoryThreads
 from scripts.studio_smoke import RIDER_QUESTION, insurance_quality_issues, run_smoke
 
@@ -206,6 +206,7 @@ def test_studio_stream_sends_progress_before_verification_and_replays_saved_answ
     assert events[-1]["type"] == "answer"
     answer = events[-1]["data"]
     assert answer["text"] == CLAIM and answer["citations"][0]["page"] == 12
+    assert {"cloud", "seconds", "elapsed_seconds"}.isdisjoint(answer)
     assert calls == ["assess", "generate", "verify"]
 
     replay = client.post(path, headers=headers, json={"question": QUESTION})
@@ -225,6 +226,7 @@ def test_studio_stream_ends_with_safe_error_and_preserves_excerpt_fallback(studi
     assert all(event["type"] == "progress" for event in events[:-1])
     assert events[-1]["type"] == "error"
     assert events[-1]["data"]["can_show_excerpts"] is True
+    assert {"elapsed_seconds", "node_ms"}.isdisjoint(events[-1]["data"])
     assert "Private" not in response.text
     assert not threads.receipts
 
@@ -493,9 +495,9 @@ def test_studio_smoke_ceo_provider_failure_blocks_only_followup(studio, capsys):
 @pytest.mark.parametrize(("regression", "expected"), [
     ("ceo_quality", "BLOCKED Co-founder follow-up"),
     ("changed_thread", "thread changed"),
-    ("missing_resolve", "resolve did not run"),
+    ("wrong_followup", "expected answer content missing"),
 ])
-def test_studio_smoke_requires_passing_ceo_and_contextual_resolution(studio, capsys, monkeypatch, regression, expected):
+def test_studio_smoke_requires_passing_ceo_and_contextual_answer(studio, capsys, monkeypatch, regression, expected):
     client, document, _, retrieved, _, _, _ = studio
     post = client.post
     trace_ids = []
@@ -504,14 +506,14 @@ def test_studio_smoke_requires_passing_ceo_and_contextual_resolution(studio, cap
         response = post(path, **kwargs)
         question = kwargs["json"]["question"]
         body = response.json()
-        trace_ids.append(body["cloud"]["trace_id"])
         if question == CEO_QUESTION and regression == "ceo_quality":
             body["text"] = "Incorrect CEO"
         if question == FOLLOW_UP:
             if regression == "changed_thread":
                 body["thread_id"] = str(uuid4())
-            if regression == "missing_resolve":
-                body["cloud"]["model_calls"] = [call for call in body["cloud"]["model_calls"] if call["stage"] != "resolve"]
+            if regression == "wrong_followup":
+                body["text"] = "Incorrect co-founders"
+        trace_ids.append(trace_id_for(body["request_id"], body["thread_id"]))
         monkeypatch.setattr(response, "json", lambda: body)
         return response
 

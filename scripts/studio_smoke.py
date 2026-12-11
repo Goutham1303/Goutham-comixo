@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from cookr_studio.cloud_demo import PDF_NAME
 from evals.validate import CORPUS_DIR
 from rag.agent.contracts import ChatResponse
+from rag.agent.service import trace_id_for
 
 RIDER_QUESTION = (
     "I’m considering becoming a Cookr delivery partner. If I download the "
@@ -103,21 +104,13 @@ def run_smoke(client, document, headers):
                   f" | stage {body.get('failed_stage')} | trace {body.get('trace_id')}"
                   f" | excerpts {body.get('can_show_excerpts', False)}")
             continue
-        cloud = body.get("cloud")
-        cloud = cloud if isinstance(cloud, dict) else {}
-        raw_calls = cloud.get("model_calls")
-        model_calls = [
-            call for call in raw_calls
-            if isinstance(call, dict) and isinstance(call.get("stage"), str) and isinstance(call.get("model"), str)
-            and type(call.get("attempts")) is int
-        ] if isinstance(raw_calls, list) else []
-        trace = cloud.get("trace_id") or body.get("trace_id")
         try:
-            answer = ChatResponse.model_validate({key: value for key, value in body.items() if key != "cloud"})
+            answer = ChatResponse.model_validate(body)
         except ValidationError:
             counts["answer-quality failures"] += 1
-            print(f"ANSWER-QUALITY FAILURE {label} | invalid chat response | trace {trace}")
+            print(f"ANSWER-QUALITY FAILURE {label} | invalid chat response | trace unavailable")
             continue
+        trace = trace_id_for(answer.request_id, answer.thread_id)
         pages = {citation.page for citation in answer.citations}
         issues = []
         if answer.outcome != expected:
@@ -128,11 +121,8 @@ def run_smoke(client, document, headers):
             issues.append("expected answer content missing")
         if label == "Rider insurance":
             issues.extend(insurance_quality_issues(answer.text))
-        if follow_up:
-            if str(answer.thread_id) != ceo_thread:
-                issues.append("thread changed")
-            if not any(call["stage"] == "resolve" and call["attempts"] > 0 for call in model_calls):
-                issues.append("resolve did not run")
+        if follow_up and str(answer.thread_id) != ceo_thread:
+            issues.append("thread changed")
         if issues:
             counts["answer-quality failures"] += 1
             status = "ANSWER-QUALITY FAILURE"
@@ -144,10 +134,8 @@ def run_smoke(client, document, headers):
         else:
             counts["correct abstentions"] += 1
             status = "PASS CORRECT ABSTENTION"
-        calls = ", ".join(f"{call['stage']}={call['model']}({call['attempts']})"
-                          for call in model_calls)
         details = f" | {', '.join(issues)}" if issues else ""
-        print(f"{status} {label} | {answer.outcome} | PDF pages {sorted(pages)} | {calls} | trace {trace}{details}")
+        print(f"{status} {label} | {answer.outcome} | PDF pages {sorted(pages)} | trace {trace}{details}")
     print("Summary | " + " | ".join(f"{category}: {counts[category]}" for category in (
         "verified answers", "correct abstentions", "provider failures", "answer-quality failures",
         "blocked", "request failures",

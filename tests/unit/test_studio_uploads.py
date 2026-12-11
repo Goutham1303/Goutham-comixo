@@ -218,7 +218,7 @@ def studio_uploads(monkeypatch, request):
     with studio_client() as client:
         yield SimpleNamespace(client=client, qdrant=qdrant, embeddings=embeddings, calls=calls,
                               pinned_queries=pinned_queries, factory_calls=factory_calls, index=uploads,
-                              failure=failure, text_provider=text_provider, instructions=instructions,
+                              failure=failure, instructions=instructions,
                               restart=studio_client, records=records, registry=registry)
 
 
@@ -258,7 +258,7 @@ def test_uploaded_pdf_and_markdown_citations_and_document_isolation(studio_uploa
     assert reply_a["text"] == a_text
     assert reply_a["citations"][0]["page"] == 2
     assert reply_a["citations"][0]["doc_id"] == a["id"]
-    assert reply_a["cloud"]["collection"] == UPLOADS_COLLECTION
+    assert "cloud" not in reply_a
     before = len(studio.calls)
     rejected = chat(studio, b["id"], thread_id=reply_a["thread_id"])
     assert rejected.status_code == 404 and rejected.json()["code"] == "thread_not_found"
@@ -315,7 +315,6 @@ def test_uploads_use_configured_provider_and_fail_closed(studio_uploads):
     doc_id = upload(studio, "office.md", b"# Office\n\nThe office opens at nine.").json()["id"]
     result = chat(studio, doc_id)
     assert result.status_code == 200
-    assert result.json()["cloud"]["text_provider"] == studio.text_provider
     assert studio.calls == ["assess", "generate", "verify"]
     assert result.json()["outcome"] == "answer"
     assert all(prompt.startswith("You answer questions about the selected document.")
@@ -446,7 +445,6 @@ def test_selecting_original_pdf_never_uses_upload_index(studio_uploads):
     assert not studio.factory_calls
     result = chat(studio, response.json()["id"], "Who is Cookr's CEO?")
     assert result.status_code == 200, result.text
-    assert result.json()["cloud"]["collection"] == cloud_demo.DEV_COLLECTION
     assert result.json()["citations"][0]["page"] == 3
     assert studio.pinned_queries == ["Who is Cookr's CEO?"]
     assert studio.qdrant.info is None and not studio.embeddings
