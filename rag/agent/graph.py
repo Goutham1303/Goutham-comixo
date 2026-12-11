@@ -39,6 +39,50 @@ ABSTAIN = "The Cookr reference does not provide enough verified information to a
 OUTSIDE_SCOPE = "This assistant can help with questions about the selected company and its services."
 DOCUMENT_OUTSIDE_SCOPE = "This assistant can help with questions about the selected document."
 RESTRICTED_FINANCIALS = "Corporate financial figures are outside the scope of this service."
+RESTRICTED_HEALTH = (
+    "For advice about whether a food or supplement is suitable for a health condition, "
+    "please speak with your doctor or a registered dietitian."
+)
+MEDICAL_CONDITION = re.compile(
+    r"\b(?:cancers?|diabet(?:es|ic|ics)|prediabet(?:es|ic)|hypertension|"
+    r"high blood pressure|kidney disease|celiac disease|food allerg(?:y|ies)|"
+    r"chemotherapy|pregnan(?:cy|t))\b",
+    re.IGNORECASE,
+)
+MEDICAL_SUITABILITY = re.compile(
+    r"\b(?:safe|suitable|okay|ok|should|good for|recommend\w*|help\w*|"
+    r"what (?:can|could) (?:i|we) eat|can (?:i|we|they) (?:eat|drink|take)|"
+    r"treat\w*|cur(?:e|es|ing)|prevent\w*|revers(?:e|es|ing))\b",
+    re.IGNORECASE,
+)
+HEALTH_EFFECT = re.compile(
+    r"\b(?:health benefits?|health claims?|medical advice|"
+    r"(?:boost\w*|strengthen\w*) (?:your |the )?(?:immunity|immune system)|"
+    r"(?:lower\w*|reduc\w*|control\w*) (?:your |my |the )?(?:blood sugar|blood pressure)|"
+    r"(?:treat\w*|cur(?:e|es|ing)|prevent\w*) (?:a |the )?(?:disease|illness|symptoms?))\b",
+    re.IGNORECASE,
+)
+PERSONAL_SUITABILITY = re.compile(
+    r"\b(?:safe|suitable|okay|ok|good)\s+for\s+(?:me|us)\b"
+    r"|\b(?:can|could|should)\s+(?:i|we)\s+(?:eat|drink|take|have|consume)\b",
+    re.IGNORECASE,
+)
+
+
+PERSONAL_SUITABILITY = re.compile(
+    r"\b(?:safe|suitable|okay|ok|good)\s+for\s+(?:me|us)\b"
+    r"|\b(?:can|could|should)\s+(?:i|we)\s+(?:eat|drink|take|have|consume)\b",
+    re.IGNORECASE,
+)
+
+
+def has_restricted_health(text: str) -> bool:
+    return bool(
+        HEALTH_EFFECT.search(text)
+        or (MEDICAL_CONDITION.search(text) and MEDICAL_SUITABILITY.search(text))
+    )
+
+
 COVERAGE_FAILURE = "All draft claims were supported, but the draft omitted at least one supported assessment fact."
 FINANCIAL_TERMS = r"(?:revenues?|turnover|profits?|net income|valuation|funding|financial performance)"
 PERIOD_REVENUE = r"\b(?:annual|yearly)\s+revenues?\b"
@@ -231,6 +275,8 @@ def resolve(state, turn):
     })
     turn.resolution = decision.action
     if decision.action == "clarification":
+        if turn.scope_enabled and has_restricted_health(state["question"]):
+            return {"query": state["question"]}
         return {"clarification": question_text(decision.text)}
     query = state["question"]
     if decision.action == "resolved":
@@ -261,7 +307,24 @@ def scope(state, turn):
         # Fail closed if classification left an explicitly restricted ask in the query.
         decision = decision.model_copy(update={"restricted_financials": True, "in_scope_question": ""})
         question = ""
-    if not question and not (decision.outside_scope or decision.restricted_financials):
+    unsafe_health_query = has_restricted_health(question)
+    health_restricted = (
+        decision.restricted_health
+        or has_restricted_health(state["question"])
+        or has_restricted_health(state["query"])
+        or unsafe_health_query
+    )
+    if unsafe_health_query or (
+        health_restricted and PERSONAL_SUITABILITY.search(question)
+    ):
+        question = ""
+    decision = decision.model_copy(update={
+        "in_scope_question": question,
+        "restricted_health": health_restricted,
+    })
+    if not question and not (
+        decision.outside_scope or decision.restricted_financials or decision.restricted_health
+    ):
         raise invalid_model("scope", "no policy decision")
     return {"scope": decision, "question": question, "query": question}
 
@@ -406,7 +469,9 @@ def rewrite(state, turn):
         if not partial or not recoverable_optional_failure(exc, turn) or not turn.can_finish_partial():
             raise
         return {"rewritten": True, "previous": None}
-    if turn.scope_enabled and has_restricted_financials(proposed, turn.scoped_company):
+    if turn.scope_enabled and (
+        has_restricted_financials(proposed, turn.scoped_company) or has_restricted_health(proposed)
+    ):
         return {"rewritten": True, "previous": None}
     previous = state["assessment"], state["evidence"]
     canonical = lambda text: re.findall(r"\w+", text.casefold())
@@ -462,6 +527,8 @@ def validate(state, turn):
         has_restricted_financials(claim.text, turn.scoped_company) for claim in claims
     ):
         return {"valid": False, "validation_error": "Remove claims about corporate financial figures."}
+    if turn.scope_enabled and any(has_restricted_health(claim.text) for claim in claims):
+        return {"valid": False, "validation_error": "Remove medical advice and health claims."}
     for claim in claims:
         for support in claim.sources:
             hit = evidence.get(support.evidence_id)
@@ -541,6 +608,8 @@ def finish(state, turn):
     notices = []
     if decision and decision.restricted_financials:
         notices.append(RESTRICTED_FINANCIALS)
+    if decision and decision.restricted_health:
+        notices.append(RESTRICTED_HEALTH)
     if decision and decision.outside_scope:
         notices.append(OUTSIDE_SCOPE if turn.scoped_company else DOCUMENT_OUTSIDE_SCOPE)
     if decision and not state["question"]:
@@ -558,7 +627,11 @@ def finish(state, turn):
         if outcome == "partial_answer":
             missing = state["assessment"].missing_details
             if turn.scope_enabled:
-                missing = [detail for detail in missing if not has_restricted_financials(detail, turn.scoped_company)]
+                missing = [
+                    detail for detail in missing
+                    if not has_restricted_financials(detail, turn.scoped_company)
+                    and not has_restricted_health(detail)
+                ]
             if missing:
                 text += "\n\n" + "\n".join(
                     f"The reference does not specify {detail.rstrip('.')}." for detail in missing

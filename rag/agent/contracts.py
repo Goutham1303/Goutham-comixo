@@ -54,6 +54,7 @@ class ScopeDecision(StrictModel):
     in_scope_question: str = Field(max_length=2000)
     outside_scope: bool
     restricted_financials: bool
+    restricted_health: bool
 
 
 class Rewrite(StrictModel):

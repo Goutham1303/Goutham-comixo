@@ -111,7 +111,7 @@ class TimedObservations:
 
 
 class ChatService:
-    def __init__(self, threads, model, retriever_factory, *, deadline=30, recursion_limit=16,
+    def __init__(self, threads, model, retriever_factory, *, deadline: float = 30, recursion_limit=16,
                  collection=None, tracer=None, embedding_model=None, uploads=None, trace_content=False, enforce_scope=False, timed_traces=False):
         self.threads, self.model, self.retriever_factory = threads, model, retriever_factory
         self.deadline, self.recursion_limit = deadline, recursion_limit

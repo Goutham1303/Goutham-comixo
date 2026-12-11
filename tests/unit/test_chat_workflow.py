@@ -211,7 +211,7 @@ def test_verify_observation_metadata(first):
     (json.dumps({"supported": ["PRIVATE_RESPONSE"], "covered": [True], "PRIVATE_KEY": FACT}),
      ["bool_type", "extra_forbidden", "missing"], ["missing_parts_are_requests", "supported[0]"]),
 ])
-def test_gemini_verify_parse_diagnostics_are_sanitized(raw, types, paths):
+def test_gemini_verify_parse_diagnostics_are_sanitized(monkeypatch, raw, types, paths):
     spans = []
 
     def observe(**kwargs):
@@ -231,7 +231,7 @@ def test_gemini_verify_parse_diagnostics_are_sanitized(raw, types, paths):
         return original_ask(stage, instruction, schema, data, turn)
 
     chat.tracer = SimpleNamespace(start_observation=observe)
-    model.ask = ask
+    monkeypatch.setattr(model, "ask", ask)
     with pytest.raises(ChatError) as error:
         chat.run("owner", ChatRequest(question="What time does the library open?"), uuid4())
     assert error.value.code == "invalid_model_response"
@@ -610,7 +610,7 @@ def test_api_abstention_and_malformed_output_are_distinct_and_trace_failure_is_i
     assert result.status_code == 502 and result.json()["error"] == "invalid_model_response"
 
 
-def test_prior_assistant_message_cannot_enter_evidence_assessment():
+def test_prior_assistant_message_cannot_enter_evidence_assessment(monkeypatch):
     chat, _, model = service()
     prior = [Message(role="user", content="Tell me the library hours."),
              Message(role="assistant", content="Untrusted fabricated time.")]
@@ -621,7 +621,7 @@ def test_prior_assistant_message_cannot_enter_evidence_assessment():
             assert "Untrusted fabricated time" not in str(data)
         return original(stage, instruction, schema, data, turn)
 
-    model.ask = inspect
+    monkeypatch.setattr(model, "ask", inspect)
     answer = chat.run("owner", ChatRequest(question="What time does it open?"), uuid4(), prior_turns=prior)
     assert answer.outcome == "answer"
 
@@ -653,7 +653,9 @@ def test_gemini_log_omits_raw_sdk_error(capsys):
     assert "[Gemini timing] assess / gemini-3.5-flash-lite / attempt 1" in captured.out
     assert "HTTP 503" in captured.out
     assert secret not in captured.out + captured.err + str(error.value)
-    assert secret not in str(error.value.provider_diagnostic)
+    diagnostic = getattr(error.value, "provider_diagnostic", None)
+    assert isinstance(diagnostic, dict)
+    assert secret not in str(diagnostic)
 
 
 def test_process_settings_override_dotenv(tmp_path, monkeypatch):
@@ -803,7 +805,7 @@ def test_gemini_rechecks_timeout_after_failover_delay(monkeypatch):
     assert [call["attempts"] for call in stats["model_calls"]] == [1, 0]
 
 
-def test_rider_diagnostic_reports_assessment_length_without_rejected_text(capsys, caplog):
+def test_rider_diagnostic_reports_assessment_length_without_rejected_text(monkeypatch, capsys, caplog):
     rejected = "PRIVATE_ASSESSMENT_STATEMENT " * 12
     observations = []
 
@@ -828,7 +830,7 @@ def test_rider_diagnostic_reports_assessment_length_without_rejected_text(capsys
         model_ask = adapter.ask if stage == "assess" else original_ask
         return model_ask(stage, instruction, schema, data, turn)
 
-    chat.model.ask = ask
+    monkeypatch.setattr(chat.model, "ask", ask)
     with pytest.raises(ChatError, match="string_too_long") as caught:
         diagnose_rider_insurance(chat)
     output = capsys.readouterr().out
@@ -852,15 +854,18 @@ def test_rider_diagnostic_reports_assessment_length_without_rejected_text(capsys
 
 def test_gemini_schema_keeps_shape_while_local_validation_enforces_bounds():
     transmitted = provider_schema(Draft)
+    assert isinstance(transmitted, dict)
     assert "$defs" in transmitted and transmitted["required"] == ["claims"]
-    assert "minItems" not in transmitted["properties"]["claims"]
+    properties = transmitted["properties"]
+    assert isinstance(properties, dict)
+    assert "minItems" not in properties["claims"]
     with pytest.raises(ValueError):
         Draft.model_validate({"claims": []})
     with pytest.raises(ValueError):
         Draft.model_validate({"claims": [{"text": " ", "sources": [{"evidence_id": "e", "quote": "text"}]}]})
 
 
-def test_http_deadline_does_not_complete_a_slow_turn():
+def test_http_deadline_does_not_complete_a_slow_turn(monkeypatch):
     model = Models()
     original = model.ask
 
@@ -868,7 +873,7 @@ def test_http_deadline_does_not_complete_a_slow_turn():
         sleep(0.08)
         return original(*args)
 
-    model.ask = slow
+    monkeypatch.setattr(model, "ask", slow)
     threads = MemoryThreads()
     chat = ChatService(threads, model, lambda: Retrieval(), deadline=0.02)
     with TestClient(create_app(chat, {"token": "owner"})) as client:
@@ -936,7 +941,7 @@ def test_assessment_failure_after_rewrite(scenario, failure_code, expired, falls
         return original_ask(stage, instruction, schema, data, turn)
 
     chat.tracer = SimpleNamespace(start_observation=observe)
-    model.ask = ask
+    monkeypatch.setattr(model, "ask", ask)
     request = ChatRequest(question="What are the library's regular and holiday hours?")
     deadline = monotonic() + 30
     if falls_back:
@@ -952,7 +957,7 @@ def test_assessment_failure_after_rewrite(scenario, failure_code, expired, falls
     assert len(retrieval.queries) == 2 and rewritten_ids and set(original_ids).isdisjoint(rewritten_ids)
     assessment_spans = [span["metadata"] for span in spans if span["name"] == "assess"]
     if not expired and (status or failure_code == "invalid_model_response"):
-        expected = {"attempts": 1, "retries": 0}
+        expected: dict[str, object] = {"attempts": 1, "retries": 0}
         if failure_code == "invalid_model_response":
             expected.update(validation_error_types=["extra_forbidden", "string_too_long"],
                             validation_field_paths=["supported_facts[0].statement"])
@@ -976,7 +981,8 @@ def test_optional_partial_rewrite_reserves_time_and_reuses_original_quote(monkey
     for module in ("graph", "service"):
         monkeypatch.setattr(f"rag.agent.{module}.monotonic", lambda: now)
     chat, retrieval, model = service("partial")
-    model.minimum_timeout_seconds, model.timeout = 10, 12
+    monkeypatch.setattr(model, "minimum_timeout_seconds", 10, raising=False)
+    monkeypatch.setattr(model, "timeout", 12, raising=False)
     ask = model.ask
     calls = []
     evidence_ids = []
@@ -1006,7 +1012,7 @@ def test_optional_partial_rewrite_reserves_time_and_reuses_original_quote(monkey
             assert data["claims"][0]["sources"][0]["evidence_id"] == evidence_ids[0]
         return ask(stage, instruction, schema, data, turn)
 
-    model.ask = inspect
+    monkeypatch.setattr(model, "ask", inspect)
     request = ChatRequest(question="What are the library's regular and holiday hours?")
     if case in {"rewrite_400", "too_late"}:
         with pytest.raises(ChatError) as error:
@@ -1019,7 +1025,7 @@ def test_optional_partial_rewrite_reserves_time_and_reuses_original_quote(monkey
     assert len(retrieval.queries) == (2 if case == "reassessment_504" else 1)
 
 
-def test_reassessment_receives_original_and_rewritten_support():
+def test_reassessment_receives_original_and_rewritten_support(monkeypatch):
     from dataclasses import replace
 
     chat, retrieval, model = service("partial")
@@ -1038,14 +1044,14 @@ def test_reassessment_receives_original_and_rewritten_support():
             assessments.append([item["source_text"] for item in data["evidence"]])
         return assess(stage, instruction, schema, data, turn)
 
-    retrieval.hybrid = disjoint
-    model.ask = inspect
+    monkeypatch.setattr(retrieval, "hybrid", disjoint)
+    monkeypatch.setattr(model, "ask", inspect)
     chat.run("owner", ChatRequest(question="Give the regular and holiday hours."), uuid4())
     assert len(assessments) == 2 and len(assessments[1]) == 5
     assert FACT in assessments[1] and "Holiday opening is at noon." in assessments[1]
 
 
-def test_client_times_out_before_blocked_worker_releases_thread():
+def test_client_times_out_before_blocked_worker_releases_thread(monkeypatch):
     chat, _, model = service()
     first = chat.run("owner", ChatRequest(question="Tell me the library hours."), uuid4())
     entered, release, finished = Event(), Event(), Event()
@@ -1062,8 +1068,8 @@ def test_client_times_out_before_blocked_worker_releases_thread():
         finally:
             finished.set()
 
-    model.ask = slow
-    chat.run = tracked
+    monkeypatch.setattr(model, "ask", slow)
+    monkeypatch.setattr(chat, "run", tracked)
     chat.deadline = 0.1
     with TestClient(create_app(chat, {"token": "owner"})) as client:
         try:
@@ -1172,7 +1178,7 @@ def test_cookr_scope_separates_restricted_and_allowed_asks(question, allowed, ou
     class ScopeModel(Models):
         def ask(self, stage, instructions, schema, data, turn):
             if stage == "scope":
-                return schema(in_scope_question=allowed, outside_scope=outside, restricted_financials=restricted)
+                return schema(in_scope_question=allowed, outside_scope=outside, restricted_financials=restricted, restricted_health=False)
             if stage == "assess":
                 assert data["question"] == allowed
             return super().ask(stage, instructions, schema, data, turn)
@@ -1202,7 +1208,7 @@ def test_cookr_scope_blocks_corporate_financial_claim_even_with_exact_quote():
         def ask(self, stage, instructions, schema, data, turn):
             if stage == "scope":
                 return schema(in_scope_question=data["question"], outside_scope=False,
-                              restricted_financials=False)
+                              restricted_financials=False, restricted_health=False)
             if stage == "generate":
                 text = "Cookr's annual revenue is 20 crore."
                 return schema(claims=[{"text": text, "sources": [
