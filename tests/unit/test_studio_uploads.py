@@ -67,8 +67,9 @@ class FakeQdrant:
 
     def create_payload_index(self, name, field, *, field_schema, wait):
         assert name == UPLOADS_COLLECTION and field == "doc_id" and wait
+        assert self.info is not None
         self.info.payload_schema[field] = SimpleNamespace(data_type=field_schema)
-        return SimpleNamespace(status=models.UpdateStatus.COMPLETED)
+        return SimpleNamespace(status=getattr(models, "UpdateStatus").COMPLETED)
 
     def scoped(self, name, scope):
         assert name == UPLOADS_COLLECTION
@@ -101,7 +102,7 @@ class FakeQdrant:
                 id=point.id, payload=point.payload,
                 vector={"dense": point.vector["dense"], "bm25": models.SparseVector(indices=[1], values=[1.0])},
             )
-        return SimpleNamespace(status=models.UpdateStatus.COMPLETED)
+        return SimpleNamespace(status=getattr(models, "UpdateStatus").COMPLETED)
 
     def query_points(self, name, *, prefetch, query_filter, with_payload, **kwargs):
         assert kwargs["query"].fusion == models.Fusion.DBSF
@@ -141,8 +142,9 @@ def studio_uploads(monkeypatch, request):
         data = json.loads(contents)
         if "company_name" in data:
             calls.append("scope")
-            assert data["company_name"] == "Northwind Labs"
-            result = {"in_scope_question": data["question"], "outside_scope": False, "restricted_financials": False}
+            expected_company = "Northwind Labs" if fixture_mode == "Company" else None
+            assert data["company_name"] == expected_company
+            result = {"in_scope_question": data["question"], "outside_scope": False, "restricted_financials": False, "restricted_health": False}
         elif "history" in data:
             calls.append("resolve")
             result = {"action": "verbatim", "text": ""}
@@ -171,7 +173,9 @@ def studio_uploads(monkeypatch, request):
     gemini = SimpleNamespace(models=SimpleNamespace(embed_content=embed_content, generate_content=generate_content))
     uploads = UploadIndex(qdrant, gemini, SearchSettings(Settings(IndexContract(), 12, 0, None, None, None)))
     threads = MemoryThreads()
-    threads.pool = SimpleNamespace(conninfo="host=fixture.neon.tech")
+    monkeypatch.setattr(
+        threads, "pool", SimpleNamespace(conninfo="host=fixture.neon.tech"), raising=False,
+    )
     monkeypatch.setattr(cloud_demo, "PostgresThreads", MemoryThreads)
 
     class PinnedRetriever:
@@ -275,7 +279,7 @@ def test_uploaded_pdf_and_markdown_citations_and_document_isolation(studio_uploa
     assert citation["page"] is None and citation["pdf_sha256"] is None
     assert citation["heading_path"] == ["Operations", "Findings"]
     assert chat(studio, b["id"], thread_id=reply_b["thread_id"]).status_code == 200
-    assert studio.calls[-4:] == ["resolve", "assess", "generate", "verify"]
+    assert studio.calls[-5:] == ["resolve", "scope", "assess", "generate", "verify"]
 
     before = (len(studio.embeddings), len(studio.calls), len(studio.qdrant.searches))
     assert excerpts(studio, a["id"], "blue comet").json() == {"excerpts": []}
@@ -288,7 +292,8 @@ def test_uploaded_pdf_and_markdown_citations_and_document_isolation(studio_uploa
     studio.qdrant.foreign = next(p for p in studio.qdrant.points.values() if p.payload["doc_id"] == b["id"])
     response = chat(studio, a["id"])
     assert response.status_code == 502 and response.json()["code"] == "invalid_retrieval_response"
-    assert len(studio.calls) == before[1] and b_text not in response.text
+    assert studio.calls[before[1]:] == ["scope"]
+    assert b_text not in response.text
 
 
 @pytest.mark.parametrize(("name", "body", "message"), [
@@ -315,7 +320,7 @@ def test_uploads_use_configured_provider_and_fail_closed(studio_uploads):
     doc_id = upload(studio, "office.md", b"# Office\n\nThe office opens at nine.").json()["id"]
     result = chat(studio, doc_id)
     assert result.status_code == 200
-    assert studio.calls == ["assess", "generate", "verify"]
+    assert studio.calls == ["scope", "assess", "generate", "verify"]
     assert result.json()["outcome"] == "answer"
     assert all(prompt.startswith("You answer questions about the selected document.")
                for prompt in studio.instructions)
@@ -324,14 +329,14 @@ def test_uploads_use_configured_provider_and_fail_closed(studio_uploads):
     studio.calls.clear()
     invalid_quote = chat(studio, doc_id).json()
     assert invalid_quote["outcome"] == "insufficient_evidence" and not invalid_quote["citations"]
-    assert studio.calls == ["assess", "generate", "generate"]
+    assert studio.calls == ["scope", "assess", "generate", "generate"]
 
     studio.failure.clear()
     studio.failure["verify"] = True
     studio.calls.clear()
     rejected = chat(studio, doc_id).json()
     assert rejected["outcome"] == "insufficient_evidence" and not rejected["citations"]
-    assert studio.calls == ["assess", "generate", "verify", "generate", "verify"]
+    assert studio.calls == ["scope", "assess", "generate", "verify", "generate", "verify"]
 
 
 def test_indexing_retry_keeps_partial_points_inaccessible_and_reuses_them(studio_uploads, monkeypatch):
