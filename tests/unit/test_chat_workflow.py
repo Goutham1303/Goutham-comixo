@@ -102,6 +102,53 @@ def service(scenario="answer", model=None):
     return ChatService(MemoryThreads(), model, lambda: retrieval), retrieval, model
 
 
+def test_presentation_maps_each_verified_claim_to_its_own_source():
+    class TwoClaimModel(Models):
+        def ask(self, stage, instructions, schema, data, turn):
+            if stage == "generate":
+                ids = [item["id"] for item in data["evidence"]]
+                return schema(claims=[
+                    {"text": FACT, "sources": [{"evidence_id": ids[1], "quote": FACT}]},
+                    {"text": "Opening time is 9 a.m.", "sources": [
+                        {"evidence_id": ids[0], "quote": FACT}, {"evidence_id": ids[1], "quote": FACT},
+                        {"evidence_id": ids[1], "quote": FACT},
+                    ]},
+                ])
+            if stage == "verify":
+                return schema(supported=[True, True], covered=[True], missing_parts_are_requests=True)
+            return super().ask(stage, instructions, schema, data, turn)
+
+    chat, _, _ = service(model=TwoClaimModel(scenario="partial"))
+    result = chat.run("owner", ChatRequest(question="What are the regular and holiday hours?"), uuid4(),
+                      skip_partial_rewrite=True)
+
+    assert [citation.page for citation in result.citations] == [2, 1]
+    assert result.presentation is not None
+    assert [claim.citation_indices for claim in result.presentation.claims] == [[0], [1, 0]]
+    assert result.presentation.limitations == ["The reference does not specify holiday hours."]
+    assert result.presentation.notices == []
+    assert result.text == (
+        f"{FACT}\nOpening time is 9 a.m.\n\nThe reference does not specify holiday hours."
+    )
+
+
+def test_existing_receipt_with_no_presentation_still_replays():
+    chat, _, model = service()
+    request = ChatRequest(question="What time does the library open?")
+    key = uuid4()
+    answer = chat.run("owner", request, key)
+    receipt = chat.threads.receipts[answer.thread_id, key]["response"]
+    del receipt["presentation"]
+    model.stages.clear()
+
+    replayed = chat.run("owner", request, key)
+
+    assert replayed.text == answer.text
+    assert replayed.citations == answer.citations
+    assert replayed.presentation is None
+    assert model.stages == []
+
+
 @pytest.mark.parametrize("first", [
     "coverage", "claim", "missing", "malformed", "short_coverage", "long_coverage", "provider_error", "bad_quote",
     "shape_recovers", "shape_retry_malformed",
@@ -1193,6 +1240,9 @@ def test_cookr_scope_separates_restricted_and_allowed_asks(question, allowed, ou
         assert retrieval.queries == [allowed] and result.citations
         assert result.outcome == ("partial_answer" if outside or restricted else "answer")
     assert "Confirm these details with Cookr" not in result.text
+    assert result.presentation is not None
+    assert bool(result.presentation.notices) == (outside or restricted or allowed == "What is the annual revenue of Cookr?")
+    assert len(result.presentation.claims) == bool(result.citations)
     if restricted or allowed == "What is the annual revenue of Cookr?":
         assert "corporate financial figures are outside" in result.text.lower()
 

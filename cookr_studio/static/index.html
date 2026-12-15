@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#103e37">
+<meta name="theme-color" content="#163c34">
 <title>Cookr · Document Studio</title>
 <link rel="stylesheet" href="/assets/studio.css">
 <script defer src="/assets/studio.js"></script>
@@ -26,8 +26,14 @@
     <footer><span class="live-dot"></span> Local workspace</footer>
   </aside>
   <main>
-    <header class="top"><span>Document chat</span><span id="top-status" class="top-status">No document loaded</span></header>
-    <section id="transcript" class="transcript" aria-label="Conversation" aria-live="polite">
+    <header class="top">
+      <div class="top-context">
+        <span>Document chat</span>
+        <span id="top-source" class="top-source" hidden></span>
+      </div>
+      <span id="top-status" class="top-status" role="status">No document loaded</span>
+    </header>
+    <section id="transcript" class="transcript" aria-label="Conversation" role="log">
       <div id="welcome" class="welcome">
         <div class="folio" aria-hidden="true"><span class="folio-sheet"></span><span class="folio-star">✳</span></div>
         <h1>Ask your document.</h1>
@@ -45,7 +51,7 @@
         <textarea id="question" placeholder="Upload a PDF to start…" maxlength="2000" rows="1" disabled></textarea>
         <button id="send" type="submit" title="Send question" aria-label="Send question" disabled>↑</button>
       </form>
-      <p class="composer-hint">Enter to send <span>·</span> Relevant excerpts are sent to Gemini</p>
+      <p class="composer-hint">Enter to send <span>·</span> Shift+Enter for a new line</p>
     </div>
   </main>
 </div>
