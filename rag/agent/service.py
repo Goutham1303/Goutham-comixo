@@ -267,7 +267,10 @@ class ChatService:
                 result = answer(request.question, history, turn, self.recursion_limit, combined_answer=combined_answer,
                                 skip_partial_rewrite=skip_partial_rewrite)
                 mark("graph")
-                thread.commit(request.question, history, result, turn.guard)
+                thread.commit(
+                    request.question, history, result, turn.guard,
+                    scope_reasons=turn.scope_reasons, flagged_parts=turn.flagged_parts,
+                )
                 mark("checkpoint_write")
                 # For Postgres, failure here rolls the receipt and checkpoint back together.
                 turn.guard()

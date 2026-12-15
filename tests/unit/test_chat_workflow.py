@@ -1178,7 +1178,7 @@ def test_cookr_scope_separates_restricted_and_allowed_asks(question, allowed, ou
     class ScopeModel(Models):
         def ask(self, stage, instructions, schema, data, turn):
             if stage == "scope":
-                return schema(in_scope_question=allowed, outside_scope=outside, restricted_financials=restricted, restricted_health=False)
+                return schema(in_scope_question=allowed, outside_scope=outside, restricted_financials=restricted, restricted_health=False, flagged_parts=[])
             if stage == "assess":
                 assert data["question"] == allowed
             return super().ask(stage, instructions, schema, data, turn)
@@ -1208,7 +1208,7 @@ def test_cookr_scope_blocks_corporate_financial_claim_even_with_exact_quote():
         def ask(self, stage, instructions, schema, data, turn):
             if stage == "scope":
                 return schema(in_scope_question=data["question"], outside_scope=False,
-                              restricted_financials=False, restricted_health=False)
+                              restricted_financials=False, restricted_health=False, flagged_parts=[])
             if stage == "generate":
                 text = "Cookr's annual revenue is 20 crore."
                 return schema(claims=[{"text": text, "sources": [

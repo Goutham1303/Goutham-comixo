@@ -126,6 +126,12 @@ SCOPE = (
     "customer fees, service details, and public company information like leadership and contact details. "
     "Distinguish what a worker or service partner earns from what the company earns. Use the resolved query to interpret "
     "references, keep the original meaning, and do not answer any part of the question. "
+    "For each flagged ask, return an item in flagged_parts with reason and text. Use the exact reason values "
+    "outside_scope, restricted_health, or restricted_financials. Copy text verbatim as a contiguous excerpt "
+    "of the original question field, never from resolved_query. Include only the restricted or unrelated ask. "
+    "In a mixed question, exclude the allowed asks and never copy the entire question. "
+    "If no exact excerpt isolates a flagged ask, omit that item and keep its reason flag. "
+    "Return an empty list when there are no excerpts."
 )
 
 

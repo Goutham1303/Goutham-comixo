@@ -144,7 +144,7 @@ def studio_uploads(monkeypatch, request):
             calls.append("scope")
             expected_company = "Northwind Labs" if fixture_mode == "Company" else None
             assert data["company_name"] == expected_company
-            result = {"in_scope_question": data["question"], "outside_scope": False, "restricted_financials": False, "restricted_health": False}
+            result = {"in_scope_question": data["question"], "outside_scope": False, "restricted_financials": False, "restricted_health": False, "flagged_parts": []}
         elif "history" in data:
             calls.append("resolve")
             result = {"action": "verbatim", "text": ""}

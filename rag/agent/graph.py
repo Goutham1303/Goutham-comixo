@@ -27,7 +27,9 @@ from rag.agent.contracts import (
     Message,
     Resolution,
     Rewrite,
+    FlaggedPart,
     ScopeDecision,
+    ScopeReason,
     SupportedFact,
     Verification,
 )
@@ -157,6 +159,8 @@ class Turn:
 
     trace_observations: TraceObservations | None = field(default=None, repr=False)
     on_stage: Callable[[str], None] | None = field(default=None, repr=False)
+    scope_reasons: tuple[ScopeReason, ...] = ()
+    flagged_parts: tuple[FlaggedPart, ...] = ()
 
     def record_call(self, metadata):
         index = len(self.calls)
@@ -303,6 +307,7 @@ def scope(state, turn):
         }
     decision = turn.ask("scope", prompts.SCOPE, ScopeDecision, data)
     question = decision.in_scope_question.strip()
+    classifier_kept_ask = bool(question)
     if has_restricted_financials(question, company):
         # Fail closed if classification left an explicitly restricted ask in the query.
         decision = decision.model_copy(update={"restricted_financials": True, "in_scope_question": ""})
@@ -326,6 +331,27 @@ def scope(state, turn):
         decision.outside_scope or decision.restricted_financials or decision.restricted_health
     ):
         raise invalid_model("scope", "no policy decision")
+    turn.scope_reasons = tuple(
+        reason
+        for reason, flagged in (
+            ("outside_scope", decision.outside_scope),
+            ("restricted_health", decision.restricted_health),
+            ("restricted_financials", decision.restricted_financials),
+        )
+        if flagged
+    )
+    original = state["question"].strip()
+    seen = set()
+    parts = []
+    for part in decision.flagged_parts:
+        key = (part.reason, part.text)
+        if part.reason not in turn.scope_reasons or part.text not in original or key in seen:
+            continue
+        if classifier_kept_ask and part.text == original:
+            continue
+        parts.append(part)
+        seen.add(key)
+    turn.flagged_parts = tuple(parts)
     return {"scope": decision, "question": question, "query": question}
 
 

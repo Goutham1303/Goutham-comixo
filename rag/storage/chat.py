@@ -5,8 +5,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import Lock
 from time import monotonic
-from typing import TypedDict
-from uuid import uuid4
+from typing import Callable, TypedDict
+from uuid import UUID, uuid4
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -17,6 +17,8 @@ from psycopg.types.json import Jsonb
 
 from rag.agent.contracts import (
     HISTORY_LIMIT,
+    FlaggedPart,
+    ScopeReason,
     HISTORY_MESSAGE_LIMIT,
     ChatResponse,
     Message,
@@ -37,6 +39,23 @@ CREATE TABLE IF NOT EXISTS cookr_chat_receipts (
     response jsonb NOT NULL,
     PRIMARY KEY (thread_id, request_id)
 );
+CREATE TABLE IF NOT EXISTS cookr_chat_scope_events (
+    thread_id uuid NOT NULL,
+    request_id uuid NOT NULL,
+    question text NOT NULL CHECK (char_length(question) BETWEEN 1 AND 2000),
+    reasons text[] NOT NULL CHECK (
+        cardinality(reasons) > 0
+        AND reasons <@ ARRAY['outside_scope', 'restricted_health', 'restricted_financials']::text[]
+    ),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (thread_id, request_id),
+    FOREIGN KEY (thread_id, request_id)
+        REFERENCES cookr_chat_receipts(thread_id, request_id) ON DELETE CASCADE
+);
+ALTER TABLE cookr_chat_scope_events
+    ADD COLUMN IF NOT EXISTS flagged_parts jsonb NOT NULL DEFAULT '[]'::jsonb
+        CHECK (jsonb_typeof(flagged_parts) = 'array'),
+    ALTER COLUMN question DROP NOT NULL;
 """
 
 
@@ -84,6 +103,9 @@ class CommittedThread:
     receipt_write: object
     refresh_timeout: object = lambda: None
     timings: dict | None = None
+    scope_event_write: Callable[
+        [UUID, UUID, tuple[ScopeReason, ...], tuple[FlaggedPart, ...]], None
+    ] | None = None
 
     @property
     def config(self):
@@ -104,7 +126,11 @@ class CommittedThread:
             raise ChatError("idempotency_conflict", 409, "This request ID was already used for another question.")
         return ChatResponse.model_validate(row["response"])
 
-    def commit(self, question, history, response, guard):
+    def commit(
+        self, question, history, response, guard, *,
+        scope_reasons: tuple[ScopeReason, ...] = (),
+        flagged_parts: tuple[FlaggedPart, ...] = (),
+    ):
         self.refresh_timeout()
         messages = [item.model_dump() for item in history]
         messages.extend((
@@ -115,6 +141,8 @@ class CommittedThread:
         with tracing_context(enabled=False):
             self.graph.update_state(self.config, {"messages": messages[-HISTORY_LIMIT:]}, as_node="commit")
         self.receipt_write(self.id, response.request_id, question_digest(question), response.model_dump(mode="json"))
+        if scope_reasons and self.scope_event_write is not None:
+            self.scope_event_write(self.id, response.request_id, scope_reasons, flagged_parts)
 
 
 class MemoryThreads:
@@ -214,7 +242,18 @@ class PostgresThreads:
                         (tid, rid, digest, Jsonb(value)),
                     )
 
-                yield CommittedThread(thread_id, history_graph(PostgresSaver(conn)), read, write, refresh, timings)
+                def write_scope_event(tid, rid, reasons, parts):
+                    refresh()
+                    conn.execute(
+                        "INSERT INTO cookr_chat_scope_events (thread_id, request_id, reasons, flagged_parts) "
+                        "VALUES (%s, %s, %s, %s)",
+                        (tid, rid, list(reasons), Jsonb([part.model_dump(mode="json") for part in parts])),
+                    )
+
+                yield CommittedThread(
+                    thread_id, history_graph(PostgresSaver(conn)), read, write, refresh, timings,
+                    scope_event_write=write_scope_event,
+                )
                 refresh()
         except errors.LockNotAvailable:
             raise busy_thread() from None
