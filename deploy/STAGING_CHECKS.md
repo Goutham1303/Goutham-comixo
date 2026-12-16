@@ -12,7 +12,7 @@ $py = '.\.venv\Scripts\python.exe'
 
 The unit suite creates a small synthetic artifact, exports a read-only bundle layout and exercises the staging HTTP app with fake providers and in-memory threads. For an existing release bundle, run `python -m deploy.fixture_smoke --root <bundle>` with its three release pins set.
 
-To run the separate live infrastructure smoke from the repository root, use `python -m tests.integration.provider_smoke`. It checks the direct Gemini endpoints, Qdrant and Neon. Voyage, the pooled Neon endpoint and Langfuse are checked when configured. The smoke uses the same environment-over-file precedence as the backend. Test the configured chat provider with an authenticated staging chat request, especially when using OpenRouter.
+To run the separate live infrastructure smoke from the repository root, use `python -m tests.integration.provider_smoke`. It checks OpenRouter structured chat, direct Gemini embeddings, Qdrant and Neon. Voyage, the pooled Neon endpoint and Langfuse are checked when configured. The smoke uses the same environment-over-file precedence as the backend. Test the configured chat provider with an authenticated staging chat request, to exercise retrieval, verification and persistence together.
 
 ## Staging release
 

@@ -201,7 +201,6 @@ class Turn:
                 for index in range(first, len(self.calls)):
                     debug = self.debug_calls.setdefault(index, {})
                     debug["input"] = {"instruction": instruction, "data": data, "schema": schema.__name__}
-                    # A failed provider during model failover has its own observation.
                     if index == len(self.calls) - 1:
                         debug["output"] = output
 

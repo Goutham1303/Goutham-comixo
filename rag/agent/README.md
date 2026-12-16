@@ -116,7 +116,7 @@ Live checks require the configured development services:
 
 The five-case answer smoke test covers supported, partial, ambiguous, unsupported, and follow-up questions. The live API check starts two FastAPI processes against Neon and checks Langfuse for the follow-up trace. Set up Neon first and stop the manual API instance before running the live check.
 
-Run `evals.answers` without flags for the full development evaluation. It checks outcomes and citation provenance in code and uses a separate Gemini call to grade factual correctness and citation support. Exit code `2` indicates a provider or live acceptance failure. See the [evaluation guide](../../evals/README.md) for resumable runs and reports.
+Run `evals.answers` without flags for the full development evaluation. It checks outcomes and citation provenance in code and uses a separate OpenRouter call to grade factual correctness and citation support. Exit code `2` indicates a provider or live acceptance failure. See the [evaluation guide](../../evals/README.md) for resumable runs and reports.
 
 Production use requires application identity integration, an approved retention policy, and release evaluation.
 

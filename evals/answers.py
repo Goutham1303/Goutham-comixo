@@ -20,7 +20,7 @@ from rag.agent.contracts import ChatRequest, ChatResponse, Message, StrictModel
 from rag.agent.errors import ChatError, invalid_model
 from rag.agent.graph import Turn
 from rag.agent.service import live_service
-from rag.agent.settings import chat_provider_settings, chat_settings, settings_values
+from rag.agent.settings import chat_settings, settings_values
 from rag.indexing.inputs import ENV_PATH, INPUT_ROOT, IndexingError, load_index_input
 from rag.indexing.providers import PAUSE_ON_THROTTLE, PROVIDER_GUARD
 from rag.retrieval.search import load_search_settings
@@ -173,14 +173,12 @@ def digest(data):
 
 def candidate():
     values = settings_values()
-    if chat_provider_settings(values)[0] != "gemini":
-        raise IndexingError("Phase 6 requires CHAT_PROVIDER=gemini.")
     chat = chat_settings(values, persistent=False)
     search = load_search_settings(ENV_PATH, live=False, require_voyage=False)
     plan = load_index_input(INPUT_ROOT, MANIFEST_PATH, search.index.contract)
     sources = sorted((ROOT / "rag").rglob("*.py")) + sorted((ROOT / "evals").glob("*.py"))
     revision = subprocess.run(["git", "rev-parse", "HEAD"], check=False, cwd=ROOT, capture_output=True, text=True)
-    return {"provider": "gemini", "generation": chat.generate, "grading": chat.grade,
+    return {"provider": "openrouter", "generation": chat.model, "grading": chat.model,
             "deadline_seconds": chat.deadline, "provider_timeout_seconds": chat.provider_timeout,
             "max_retries": chat.retries, "recursion_limit": chat.recursion_limit,
             "fusion": "dbsf", "dense_prefetch": search.dense_k, "sparse_prefetch": search.sparse_k,
@@ -313,8 +311,7 @@ def main():
             token = PAUSE_ON_THROTTLE.set(True)
             try:
                 with live_service(persistent=False, threads=MemoryThreads()) as service:
-                    if (service.model.generation, service.model.grading, service.collection) != (
-                            config["generation"], config["grading"], config["collection"]):
+                    if (service.model.model, service.collection) != (config["generation"], config["collection"]):
                         raise IndexingError("Live service differs from the selected candidate.")
                     chunks = service.retriever_factory().chunks
                     mapper = EvidenceMapper(chunks.values())

@@ -8,7 +8,7 @@ from psycopg.errors import LockNotAvailable
 
 from cookr_studio import cloud_demo
 from rag.agent.errors import ChatError
-from rag.agent.gemini import Gemini
+from rag.agent.openrouter_chat import OpenRouterChat
 from rag.storage import chat
 
 
@@ -16,7 +16,6 @@ from rag.storage import chat
 def test_studio_neon_warmup_lifespan(monkeypatch, capsys, mode):
     events = []
     monkeypatch.setenv("COOKR_STUDIO_WARM_NEON", "0" if mode == "lazy" else "1")
-    monkeypatch.delenv("COOKR_STUDIO_SECONDARY_MODEL", raising=False)
 
     class Pool:
         conninfo = "host=fixture.neon.tech"
@@ -36,7 +35,7 @@ def test_studio_neon_warmup_lifespan(monkeypatch, capsys, mode):
         events.append("service_open")
         try:
             yield SimpleNamespace(
-                model=Gemini(None, "fixture", "fixture", 12, 0),
+                model=OpenRouterChat(None, "fixture", 12, 0),
                 threads=chat.PostgresThreads(Pool()),
                 collection=cloud_demo.DEV_COLLECTION,
                 tracer=object(),

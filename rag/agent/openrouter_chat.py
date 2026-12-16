@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+from contextlib import contextmanager
 from time import monotonic
 
+import httpx
 from pydantic import ValidationError
 
 from rag.agent.errors import ChatError, invalid_model
-from rag.agent.gemini import provider_schema, service_provider_error
+from rag.agent.provider_support import provider_schema, service_provider_error, structured_output_error
 from rag.indexing.providers import ProviderError, provider_call, provider_failure
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/"
@@ -16,12 +18,12 @@ OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1/"
 class OpenRouterChat:
     def __init__(self, client, model, timeout, retries):
         self.client = client
-        self.generation = self.grading = model
+        self.model = model
         self.timeout = timeout
         self.retries = retries
 
     def ask(self, stage, instruction, schema, data, turn):
-        model = self.generation
+        model = self.model
         contents = json.dumps(data, ensure_ascii=False)
         shape = provider_schema(schema)
         fingerprint = hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
@@ -86,9 +88,9 @@ class OpenRouterChat:
                 if finish_reason != "stop" or not isinstance(content, str) or not content:
                     raise invalid_model(stage, "OpenRouter returned no complete response")
                 return schema.model_validate_json(content, strict=True)
-            except ValidationError:
+            except ValidationError as exc:
                 status = "invalid structured response"
-                raise invalid_model(stage, "OpenRouter output failed Cookr schema validation") from None
+                raise structured_output_error(exc, stage, schema, metadata) from None
             except ChatError:
                 status = "invalid structured response"
                 raise
@@ -110,3 +112,13 @@ class OpenRouterChat:
             error = service_provider_error(exc)
             error.provider_diagnostic = diagnostic
             raise error from None
+
+
+@contextmanager
+def openrouter_chat(settings):
+    with httpx.Client(
+        base_url=OPENROUTER_BASE_URL,
+        headers={"Authorization": f"Bearer {settings.api_key}"},
+        follow_redirects=False,
+    ) as client:
+        yield OpenRouterChat(client, settings.model, settings.provider_timeout, settings.retries)

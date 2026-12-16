@@ -40,8 +40,8 @@ Use the configuration names in the project's sample environment file where avail
 
 | Service | Used for |
 | --- | --- |
-| Google Gemini | Document and query embeddings with `gemini-embedding-001` at 768 dimensions. Gemini can also run the chat workflow. |
-| OpenRouter | Chat provider for Gemini Flash and Claude Haiku models. Uses the OpenRouter HTTP API. |
+| Google Gemini | Document and query embeddings with `gemini-embedding-001` at 768 dimensions. Set `GEMINI_API_KEY` for embedding calls. |
+| OpenRouter | Runs all chat stages. Set `OPENROUTER_API_KEY` and `OPENROUTER_CHAT_MODEL` to a supported Gemini Flash or Claude Haiku model. |
 | Qdrant Cloud | Stores and retrieves indexed chunks. Studio uploads require BM25 cloud inference and permission to create and index the uploads collection and read and write its points. |
 | Neon Postgres | Stores thread history and completed request receipts. Follow the chat runbook for database setup. |
 | Langfuse | Records development traces and model observations. |
