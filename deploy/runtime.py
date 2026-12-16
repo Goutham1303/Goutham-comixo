@@ -75,8 +75,8 @@ def staging_service():
         try:
             with service.threads.pool.connection(timeout=5) as conn, conn.transaction():
                 conn.execute("SET LOCAL statement_timeout = '5s'")
-                for table in ("cookr_chat_threads", "cookr_chat_receipts", "checkpoints", "checkpoint_blobs",
-                              "checkpoint_writes"):
+                for table in ("cookr_chat_threads", "cookr_chat_receipts", "cookr_chat_scope_events",
+                              "checkpoints", "checkpoint_blobs", "checkpoint_writes"):
                     if conn.execute("SELECT to_regclass(%s) IS NULL AS missing", (table,)).fetchone()["missing"]:
                         raise IndexingError("missing table")
         except Exception:  # noqa: BLE001 - never emit database connection details

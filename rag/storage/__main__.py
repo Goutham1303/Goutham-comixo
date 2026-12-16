@@ -34,7 +34,7 @@ def main():
     except Exception:  # noqa: BLE001 - connection diagnostics may contain secrets
         print("Development Neon checkpoint setup failed.", file=sys.stderr)
         return 1
-    print("Development Neon checkpoint, chat ownership and Studio upload tables are ready.")
+    print("Development Neon checkpoint, chat ownership, scope event and Studio upload tables are ready.")
     return 0
 
 

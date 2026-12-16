@@ -6,6 +6,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 Outcome = Literal["answer", "partial_answer", "clarification", "insufficient_evidence"]
+ScopeReason = Literal["outside_scope", "restricted_health", "restricted_financials"]
 Question = Annotated[str, StringConstraints(min_length=1, max_length=2000, pattern=r"\S")]
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=220)]
 ClaimText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=800)]
@@ -50,11 +51,17 @@ class Resolution(StrictModel):
     text: str = Field(max_length=2000)
 
 
+class FlaggedPart(StrictModel):
+    reason: ScopeReason
+    text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
+
+
 class ScopeDecision(StrictModel):
     in_scope_question: str = Field(max_length=2000)
     outside_scope: bool
     restricted_financials: bool
     restricted_health: bool
+    flagged_parts: list[FlaggedPart] = Field(max_length=16)
 
 
 class Rewrite(StrictModel):
