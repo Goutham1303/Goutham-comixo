@@ -206,6 +206,7 @@ def test_studio_stream_sends_progress_before_verification_and_replays_saved_answ
     assert events[-1]["type"] == "answer"
     answer = events[-1]["data"]
     assert answer["text"] == CLAIM and answer["citations"][0]["page"] == 12
+    assert answer["presentation"]["claims"] == [{"text": CLAIM, "citation_indices": [0]}]
     assert {"cloud", "seconds", "elapsed_seconds"}.isdisjoint(answer)
     assert calls == ["assess", "generate", "verify"]
 
@@ -213,7 +214,7 @@ def test_studio_stream_sends_progress_before_verification_and_replays_saved_answ
     assert replay.headers["content-type"].startswith("application/x-ndjson")
     replay_events = [json.loads(line) for line in replay.text.splitlines()]
     assert [event["type"] for event in replay_events] == ["progress", "answer"]
-    assert replay_events[-1]["data"]["thread_id"] == answer["thread_id"]
+    assert replay_events[-1]["data"] == answer
     assert calls == ["assess", "generate", "verify"]
 
 

@@ -308,10 +308,6 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
             )
             .replace("Drop a PDF here", "Drop a PDF or Markdown file here")
             .replace("Upload a PDF to start", "Upload a document to start")
-            .replace(
-                "Relevant excerpts are sent to Gemini",
-                "Qdrant retrieval · Neon history · Langfuse tracing",
-            )
         )
 
     @app.get("/cloud-studio.css")

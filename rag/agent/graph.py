@@ -19,12 +19,14 @@ from rag.agent import prompts
 from rag.agent.contracts import (
     EVIDENCE_LIMIT,
     HISTORY_LIMIT,
+    AnswerPresentation,
     AssessedDraft,
     Assessment,
     ChatResponse,
     Citation,
     Draft,
     Message,
+    PresentedClaim,
     Resolution,
     Rewrite,
     FlaggedPart,
@@ -630,26 +632,29 @@ def validate(state, turn):
 
 def finish(state, turn):
     citations = []
+    presentation = AnswerPresentation()
     decision = state.get("scope")
-    notices = []
     if decision and decision.restricted_financials:
-        notices.append(RESTRICTED_FINANCIALS)
+        presentation.notices.append(RESTRICTED_FINANCIALS)
     if decision and decision.restricted_health:
-        notices.append(RESTRICTED_HEALTH)
+        presentation.notices.append(RESTRICTED_HEALTH)
     if decision and decision.outside_scope:
-        notices.append(OUTSIDE_SCOPE if turn.scoped_company else DOCUMENT_OUTSIDE_SCOPE)
+        presentation.notices.append(OUTSIDE_SCOPE if turn.scoped_company else DOCUMENT_OUTSIDE_SCOPE)
+
     if decision and not state["question"]:
-        outcome, text = "insufficient_evidence", "\n\n".join(notices)
+        outcome = "insufficient_evidence"
     elif state.get("clarification"):
-        outcome, text = "clarification", state["clarification"]
+        outcome = "clarification"
+        presentation.message = state["clarification"]
     elif not state.get("valid"):
-        outcome, text = "insufficient_evidence", ABSTAIN
-        if turn.uploaded_document:
-            text = "The selected document does not provide enough verified information to answer this request."
+        outcome = "insufficient_evidence"
+        presentation.message = (
+            "The selected document does not provide enough verified information to answer this request."
+            if turn.uploaded_document else ABSTAIN
+        )
     else:
         outcome = state["assessment"].outcome
         claims = state["draft"].claims
-        text = "\n".join(claim.text.strip() for claim in claims)
         if outcome == "partial_answer":
             missing = state["assessment"].missing_details
             if turn.scope_enabled:
@@ -658,23 +663,35 @@ def finish(state, turn):
                     if not has_restricted_financials(detail, turn.scoped_company)
                     and not has_restricted_health(detail)
                 ]
-            if missing:
-                text += "\n\n" + "\n".join(
-                    f"The reference does not specify {detail.rstrip('.')}." for detail in missing
-                )
-        if notices:
+            presentation.limitations = [
+                f"The reference does not specify {detail.rstrip('.')}." for detail in missing
+            ]
+        if presentation.notices:
             outcome = "partial_answer"
-        keys = dict.fromkeys(source.evidence_id for claim in claims for source in claim.sources)
-        for key in keys:
-            hit = state["evidence"][key]
-            citations.append(Citation(
-                doc_id=hit.doc_id, source_filename=hit.source_filename, pdf_sha256=hit.pdf_sha256,
-                page=hit.page, heading_path=hit.heading_path, chunk_id=hit.chunk_id,
+
+        citation_indices = {}
+        for claim in claims:
+            for source in claim.sources:
+                key = source.evidence_id
+                if key in citation_indices:
+                    continue
+                hit = state["evidence"][key]
+                citation_indices[key] = len(citations)
+                citations.append(Citation(
+                    doc_id=hit.doc_id, source_filename=hit.source_filename, pdf_sha256=hit.pdf_sha256,
+                    page=hit.page, heading_path=hit.heading_path, chunk_id=hit.chunk_id,
+                ))
+            presentation.claims.append(PresentedClaim(
+                text=claim.text.strip(),
+                citation_indices=list(dict.fromkeys(citation_indices[source.evidence_id] for source in claim.sources)),
             ))
-    if notices and state["question"]:
-        text += "\n\n" + "\n\n".join(notices)
+
+    body = presentation.message or "\n".join(claim.text for claim in presentation.claims)
+    sections = [body, "\n".join(presentation.limitations), *presentation.notices]
+    text = "\n\n".join(section for section in sections if section)
     return {"result": ChatResponse(
         request_id=turn.request_id, thread_id=turn.thread_id, outcome=outcome, text=text, citations=citations,
+        presentation=presentation,
     )}
 
 

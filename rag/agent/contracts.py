@@ -33,12 +33,25 @@ class Citation(StrictModel):
     chunk_id: str
 
 
+class PresentedClaim(StrictModel):
+    text: ClaimText
+    citation_indices: list[Annotated[int, Field(ge=0)]] = Field(min_length=1, max_length=EVIDENCE_LIMIT)
+
+
+class AnswerPresentation(StrictModel):
+    message: str = ""
+    claims: list[PresentedClaim] = Field(default_factory=list, max_length=8)
+    limitations: list[str] = Field(default_factory=list, max_length=8)
+    notices: list[str] = Field(default_factory=list, max_length=3)
+
+
 class ChatResponse(StrictModel):
     request_id: UUID
     thread_id: UUID
     outcome: Outcome
     text: str
     citations: list[Citation]
+    presentation: AnswerPresentation | None = None
 
 
 class Message(StrictModel):
