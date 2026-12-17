@@ -6,7 +6,6 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
-from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pymupdf
@@ -31,20 +30,12 @@ def extract(data, filename, document_id):
 
 @asynccontextmanager
 async def default_model():
-    from rag.agent.gemini import Gemini
+    from rag.agent.openrouter_chat import openrouter_chat
     from rag.agent.settings import chat_settings, settings_values
-    from rag.indexing.providers import gemini_client
 
-    values = settings_values()
-    config = chat_settings(values, persistent=False)
-    key = values.get("GEMINI_API_KEY")
-    if not key:
-        raise RuntimeError("Set GEMINI_API_KEY in the Cookr .env file.")
-    client = gemini_client(SimpleNamespace(gemini_key=key, timeout=config.provider_timeout))
-    try:
-        yield Gemini(client, config.generate, config.grade, config.provider_timeout, config.retries), config
-    finally:
-        client.close()
+    config = chat_settings(settings_values(), persistent=False)
+    with openrouter_chat(config) as model:
+        yield model, config
 
 
 @dataclass
@@ -66,7 +57,7 @@ def create_app(model_context=default_model, extractor=extract):
         app.state.lock = Lock()
         app.state.init_lock = asyncio.Lock()
         app.state.model = None
-        # Initialize Gemini only on the first question, so uploads are offline.
+        # Initialize OpenRouter only on the first question, so uploads are offline.
         try:
             yield
         finally:
@@ -139,7 +130,7 @@ def create_app(model_context=default_model, extractor=extract):
                     app.state.model = await context.__aenter__()
                     app.state.model_context = context
                 except Exception:
-                    raise HTTPException(503, "Gemini setup failed. Check your Cookr .env and active models.") from None
+                    raise HTTPException(503, "OpenRouter setup failed. Check your Cookr .env and chat model.") from None
             if document.service is None:
                 model, config = app.state.model
                 document.service = ChatService(
@@ -157,7 +148,7 @@ def create_app(model_context=default_model, extractor=extract):
             message = {
                 409: "A request is still in progress. Try again shortly.",
                 502: "The model could not complete this request. Try a shorter question.",
-                503: "Gemini is unavailable or rate-limited. Try again later.",
+                503: "The chat provider is unavailable or rate-limited. Try again later.",
                 504: "The request timed out. Try again shortly.",
             }.get(status, "Cookr could not answer this request.")
             return JSONResponse({"detail": message, "code": error.code}, status_code=status)

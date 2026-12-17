@@ -3,10 +3,17 @@
 import logging
 import math
 import warnings
+from time import monotonic
 from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
 
+from rag.agent.contracts import Rewrite
+from rag.agent.errors import ChatError
+from rag.agent.graph import Turn
+from rag.agent.openrouter_chat import openrouter_chat
+from rag.agent.settings import chat_settings
 from rag.indexing.inputs import ENV_PATH, IndexingError, read_environment
 
 
@@ -29,28 +36,23 @@ def gemini_request(http, key, model, method, payload):
     return response.raise_for_status().json()
 
 
-def gemini_text(http, key, model, prompt):
-    result = gemini_request(
-        http, key, model, "generateContent",
-        {"contents": [{"parts": [{"text": prompt}]}]},
-    )
-    parts = result["candidates"][0]["content"]["parts"]
-    return "".join(part.get("text", "") for part in parts if not part.get("thought")).strip()
-
-
-def check_generation(http, key, model):
-    prompt = f"{PASSAGE}\nWrite one short sentence that states the library's opening time."
-    if not gemini_text(http, key, model, prompt):
-        raise CheckFailed("expected a nonempty text response")
-
-
-def check_grading(http, key, model):
-    prompt = (
-        f"Evidence: {PASSAGE}\nClaim: The library opens at 9 a.m.\n"
-        "Does the evidence support the claim? Reply with one word: SUPPORTED or UNSUPPORTED."
-    )
-    if gemini_text(http, key, model, prompt).rstrip(".").upper() != "SUPPORTED":
-        raise CheckFailed("expected a SUPPORTED verdict")
+def check_openrouter(timeout, key, model):
+    try:
+        settings = chat_settings({
+            "OPENROUTER_API_KEY": key,
+            "OPENROUTER_CHAT_MODEL": model,
+            "REQUEST_TIMEOUT_SECONDS": str(timeout),
+            "CHAT_PROVIDER_TIMEOUT_SECONDS": str(min(timeout, 60)),
+            "PROVIDER_MAX_RETRIES": "0",
+        }, persistent=False)
+        with openrouter_chat(settings) as adapter:
+            turn = Turn(adapter, None, uuid4(), uuid4(), monotonic() + settings.deadline)
+            result = turn.ask("smoke", "Return the library opening time in the query field.",
+                              Rewrite, {"evidence": PASSAGE})
+    except ChatError as error:
+        raise CheckFailed(error.code) from None
+    if "9" not in result.query:
+        raise CheckFailed("expected the 9 a.m. opening time")
 
 
 def check_embedding(http, key, model, dimensions):
@@ -180,8 +182,7 @@ def main():
     }
     with httpx.Client(timeout=timeout, follow_redirects=False, trust_env=False) as http:
         checks = [
-            ("Gemini generation", check_generation, http, ("GEMINI_API_KEY", "GEMINI_GENERATION_MODEL")),
-            ("Gemini grading", check_grading, http, ("GEMINI_API_KEY", "GEMINI_GRADING_MODEL")),
+            ("OpenRouter structured chat", check_openrouter, timeout, ("OPENROUTER_API_KEY", "OPENROUTER_CHAT_MODEL")),
             ("Gemini embeddings (768 dimensions)", check_embedding, http,
              ("GEMINI_API_KEY", "GEMINI_EMBEDDING_MODEL", "EMBEDDING_DIMENSIONS")),
             ("Qdrant connectivity", check_qdrant, http, ("QDRANT_URL", "QDRANT_API_KEY")),

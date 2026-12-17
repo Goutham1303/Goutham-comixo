@@ -1,6 +1,8 @@
 import hashlib
 import json
 from contextlib import contextmanager
+from json import dumps as encode
+from json import loads as decode
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -13,7 +15,7 @@ from fastapi.testclient import TestClient
 from cookr_studio import cloud_demo
 from cookr_studio.search import DocumentSearch
 from evals.validate import CORPUS_DIR
-from rag.agent.gemini import Gemini
+from rag.agent.openrouter_chat import OpenRouterChat
 from rag.agent.service import ChatService, trace_id_for
 from rag.storage.chat import MemoryThreads
 from scripts.studio_smoke import RIDER_QUESTION, insurance_quality_issues, run_smoke
@@ -34,9 +36,9 @@ LEADERSHIP = "Cookr names Praba Santhanakrishnan as co-founder and CEO, and Sara
 def studio(monkeypatch, request):
     mode = getattr(request, "param", False)
     combined = mode is True
-    secondary = "gemini-fixture-secondary" if mode == "failover" else None
+    retry = mode == "retry"
+    monkeypatch.setattr("rag.indexing.providers.sleep", lambda _: None)
     monkeypatch.setenv("COOKR_STUDIO_COMBINED_ANSWER", "1" if combined else "0")
-    monkeypatch.setenv("COOKR_STUDIO_SECONDARY_MODEL", secondary or "")
     monkeypatch.setenv("COOKR_STUDIO_SKIP_PARTIAL_REWRITE", "1" if mode == "skip_partial" else "0")
     monkeypatch.setenv("COOKR_STUDIO_WARM_NEON", "0")
     rows = json.loads((Path(__file__).resolve().parents[1] / "fixtures" / "rider_insurance_chunks.json")
@@ -77,8 +79,9 @@ def studio(monkeypatch, request):
                                                            "quote": "Invented quote" if failure.get("quote") else quote}]})
         return {"assessment": assessment, "draft": {"claims": claims}}
 
-    def model(contents, **kwargs):
-        data = json.loads(contents)
+    def complete(path, *, json: dict, timeout):
+        assert path == "chat/completions" and 0 < timeout <= 12
+        data = decode(json["messages"][1]["content"])
         if "history" in data:
             stage = "resolve"
             response = {"action": "verbatim", "text": ""}
@@ -99,9 +102,8 @@ def studio(monkeypatch, request):
             response = assessed_draft(data)["draft"]
             if not combined and failure.get("stage"):
                 response["claims"][0]["text"] = "Private unverified draft."
-        elif "draft" in kwargs["config"].response_json_schema["properties"]:
+        elif "draft" in json["response_format"]["json_schema"]["schema"]["properties"]:
             stage = "assess_generate"
-            assert kwargs["model"] == "fixture-generation"
             response = assessed_draft(data)
         else:
             stage = "assess"
@@ -109,27 +111,27 @@ def studio(monkeypatch, request):
         calls.append(stage)
         if hook := failure.get("stage_hook"):
             hook(stage)
-        status = failure.get("models", {}).get((stage, kwargs["model"]))
-        if status and failure.get("once"):
-            del failure["models"][(stage, kwargs["model"])]
+        statuses = failure.get("statuses", {}).get(stage, [])
+        status = statuses.pop(0) if statuses else None
+        request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
         if failure.get("stage") == stage or status:
-            httpx.Response(status or 400, request=httpx.Request("POST", "https://example.invalid"),
-                           text="Private provider body.").raise_for_status()
-        return SimpleNamespace(text=json.dumps(response), usage_metadata=None)
+            return httpx.Response(status or 400, request=request, text="Private provider body.")
+        return httpx.Response(200, request=request, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": encode(response)}}],
+        })
 
     class Retrieval:
         def hybrid(self, question, *, fusion):
             retrieved.append(question)
             if failure.get("no_hits"):
                 return []
-            if combined or secondary or mode == "skip_partial":
+            if combined or retry or mode == "skip_partial":
                 if question in {CEO_QUESTION, RESOLVED}:
                     return search.hybrid("leadership co-founders CEO", fusion=fusion)
                 return search.hybrid("Cookr delivery", fusion=fusion)
             return search.hybrid(question, fusion=fusion)
 
-    fake = Gemini(SimpleNamespace(models=SimpleNamespace(generate_content=model)), "fixture-generation", "fixture", 12,
-                  int(bool(secondary)), secondary_model=secondary)
+    fake = OpenRouterChat(SimpleNamespace(post=complete), "fixture", 12, int(retry))
     threads = MemoryThreads()
     threads.pool = SimpleNamespace(conninfo="host=fixture.neon.tech")
     observations = []
@@ -144,9 +146,8 @@ def studio(monkeypatch, request):
                           collection=cloud_demo.DEV_COLLECTION, tracer=tracer)
 
     @contextmanager
-    def factory(*, persistent, secondary_model=None):
+    def factory(*, persistent):
         assert persistent
-        assert secondary_model == secondary
         yield service
 
     blob = b"selected PDF fixture"
@@ -233,7 +234,7 @@ def test_studio_stream_ends_with_safe_error_and_preserves_excerpt_fallback(studi
 
 
 @pytest.mark.parametrize("stage", ["resolve", "verify"])
-def test_studio_excerpts_after_gemini_failure(studio, stage):
+def test_studio_excerpts_after_openrouter_failure(studio, stage):
     client, document, calls, retrieved, failure, threads, rows = studio
     thread = ask(client, document).json()["thread_id"] if stage == "resolve" else None
     count = len(retrieved)
@@ -356,7 +357,7 @@ def test_baseline_skip_partial_rewrite_keeps_rider_verification(studio, capsys):
     assert [citation["page"] for citation in result["citations"]] == [11, 12]
     assert calls == ["assess", "generate", "verify"] and retrieved == [RIDER_PARTIAL]
     output = capsys.readouterr().out
-    assert "[Cookr timing]" in output and "[Gemini timing]" in output
+    assert "[Cookr timing]" in output and "[OpenRouter timing]" in output
     calls.clear()
     denied = ask(client, document, question=UNSUPPORTED)
     assert denied.json()["outcome"] == "insufficient_evidence" and calls == ["assess", "rewrite"]
@@ -416,61 +417,45 @@ def test_combined_studio_provider_failure_keeps_excerpt_action(studio, stage, ex
     assert calls == expected
 
 
-@pytest.mark.parametrize("studio", ["failover"], indirect=True)
-@pytest.mark.parametrize(("stage", "primary", "status", "expected"), [
-    ("generate", "fixture-generation", 503, ["assess", "generate", "generate", "verify"]),
-    ("verify", "fixture", 504, ["assess", "generate", "verify", "verify"]),
+@pytest.mark.parametrize("studio", ["retry"], indirect=True)
+@pytest.mark.parametrize(("stage", "status", "expected"), [
+    ("generate", 503, ["assess", "generate", "generate", "verify"]),
+    ("verify", 504, ["assess", "generate", "verify", "verify"]),
 ])
-def test_studio_stage_failover_reuses_work_and_verifies(studio, stage, primary, status, expected):
+def test_studio_stage_retry_reuses_work_and_verifies(studio, stage, status, expected):
     client, document, calls, retrieved, failure, threads, _ = studio
-    failure["models"] = {(stage, primary): status}
+    failure["statuses"] = {stage: [status]}
     response = ask(client, document)
     assert response.status_code == 200
     body = response.json()
     assert body["text"] == CLAIM and body["citations"][0]["page"] == 12
     assert calls == expected and retrieved == [QUESTION]
-    primary_span, secondary_span = [span for span in threads.observations if span["name"] == stage]
-    assert (primary_span["model"], secondary_span["model"]) == (primary, "gemini-fixture-secondary")
-    for span, outcome in ((primary_span, "switched"), (secondary_span, "structured_response_valid")):
-        metadata = span["metadata"]
-        assert metadata["failover_outcome"] == outcome and metadata["failover_primary_http_status"] == status
-        assert "failover_secondary_http_status" not in metadata
-        assert metadata["failover_model"] == "gemini-fixture-secondary"
-        assert metadata["attempts"] == 1 and metadata["retries"] == 0
-    verdict_span = [span for span in threads.observations if span["name"] == "verify"][-1]
-    assert verdict_span["metadata"]["covers_supported_parts"] is True
+    span, = [span for span in threads.observations if span["name"] == stage]
+    assert span["metadata"]["attempts"] == 2 and span["metadata"]["retries"] == 1
     assert CLAIM not in json.dumps(threads.observations)
 
 
-@pytest.mark.parametrize("studio", ["failover"], indirect=True)
-@pytest.mark.parametrize(("primary_status", "secondary_status", "verify_attempts"), [
-    (503, 503, 2), (503, 504, 2), (400, None, 1),
+@pytest.mark.parametrize("studio", ["retry"], indirect=True)
+@pytest.mark.parametrize(("statuses", "status", "error"), [
+    ([503, 503], 503, "provider_failure"),
+    ([503, 504], 504, "provider_timeout"),
+    ([400], 502, "provider_invalid_request"),
 ])
-def test_studio_verify_failure_with_secondary_stays_fail_closed(studio, primary_status, secondary_status, verify_attempts):
+def test_studio_verify_failure_stays_fail_closed(studio, statuses, status, error):
     client, document, calls, retrieved, failure, threads, _ = studio
-    failure["models"] = {("verify", "fixture"): primary_status, ("verify", "gemini-fixture-secondary"): secondary_status}
+    failure["statuses"] = {"verify": statuses.copy()}
     response = ask(client, document)
-    assert response.status_code == (secondary_status or 502)
+    assert response.status_code == status
     body = response.json()
     assert body["can_show_excerpts"] is True and CLAIM not in response.text and not threads.receipts
-    if secondary_status:
-        assert [attempt["http_status"] for attempt in body["provider"]["attempts"]] == [503, secondary_status]
-        expected = "provider_timeout" if secondary_status == 504 else "provider_failure"
-        assert body["code"] == body["model_call"]["failover_outcome"] == expected
-        assert body["model_call"]["failover_primary_http_status"] == 503
-        assert body["model_call"]["failover_secondary_http_status"] == secondary_status
-        primary, secondary = [span["metadata"] for span in threads.observations if span["name"] == "verify"]
-        assert primary["failover_primary_http_status"] == secondary["failover_primary_http_status"] == 503
-        assert "failover_secondary_http_status" not in primary
-        assert secondary["failover_secondary_http_status"] == secondary_status
-    else:
-        assert body["code"] == "provider_invalid_request" and "failover_outcome" not in body["model_call"]
+    assert [attempt["http_status"] for attempt in body["provider"]["attempts"]] == statuses
+    assert body["code"] == error
     excerpts = client.post(f"/api/documents/{document}/excerpts", json={"question": QUESTION}, headers=HEADERS)
     assert excerpts.status_code == 200 and excerpts.json()["excerpts"][0]["page"] == 12
-    assert calls == ["assess", "generate", *(["verify"] * verify_attempts)] and retrieved == [QUESTION]
+    assert calls == ["assess", "generate", *(["verify"] * len(statuses))] and retrieved == [QUESTION]
 
 
-@pytest.mark.parametrize("studio", ["failover"], indirect=True)
+@pytest.mark.parametrize("studio", ["retry"], indirect=True)
 def test_four_question_studio_smoke_with_fake_providers(studio, capsys):
     client, document, _, retrieved, _, _, _ = studio
     assert run_smoke(client, document, HEADERS) == 0
@@ -478,10 +463,10 @@ def test_four_question_studio_smoke_with_fake_providers(studio, capsys):
     assert capsys.readouterr().out.count("PASS ") == 4
 
 
-@pytest.mark.parametrize("studio", ["failover"], indirect=True)
+@pytest.mark.parametrize("studio", ["retry"], indirect=True)
 def test_studio_smoke_ceo_provider_failure_blocks_only_followup(studio, capsys):
     client, document, _, retrieved, failure, _, _ = studio
-    failure.update(models={("assess", "fixture"): 503, ("assess", "gemini-fixture-secondary"): 504}, once=True)
+    failure["statuses"] = {"assess": [503, 504]}
     assert run_smoke(client, document, HEADERS) == 1
     assert retrieved == [CEO_QUESTION, RIDER_PARTIAL, UNSUPPORTED]
     output = capsys.readouterr().out
@@ -492,7 +477,7 @@ def test_studio_smoke_ceo_provider_failure_blocks_only_followup(studio, capsys):
     assert "verified answers: 1 | correct abstentions: 1 | provider failures: 1 | answer-quality failures: 0 | blocked: 1" in output
 
 
-@pytest.mark.parametrize("studio", ["failover"], indirect=True)
+@pytest.mark.parametrize("studio", ["retry"], indirect=True)
 @pytest.mark.parametrize(("regression", "expected"), [
     ("ceo_quality", "BLOCKED Co-founder follow-up"),
     ("changed_thread", "thread changed"),
@@ -540,14 +525,14 @@ def test_studio_smoke_requires_rider_benefit_and_both_unresolved_details(text, i
     assert insurance_quality_issues(text) == issues
 
 
-@pytest.mark.parametrize("studio", ["failover"], indirect=True)
-def test_secondary_verifier_rejection_is_not_an_accepted_answer(studio):
+@pytest.mark.parametrize("studio", ["retry"], indirect=True)
+def test_retried_verifier_rejection_is_not_an_accepted_answer(studio):
     client, document, calls, retrieved, failure, threads, _ = studio
-    failure.update(models={("verify", "fixture"): 503}, once=True, reject=True)
+    failure.update(statuses={"verify": [503]}, reject=True)
     response = ask(client, document)
     assert response.status_code == 200 and response.json()["outcome"] == "insufficient_evidence"
     assert response.json()["citations"] == [] and CLAIM not in response.json()["text"]
     assert calls == ["assess", "generate", "verify", "verify", "generate", "verify"]
     assert retrieved == [QUESTION]
-    secondary, = [span for span in threads.observations if span.get("model") == "gemini-fixture-secondary"]
-    assert secondary["metadata"]["unsupported_claim_count"] == 1
+    first, repair = [span["metadata"] for span in threads.observations if span["name"] == "verify"]
+    assert first["attempts"] == 2 and first["unsupported_claim_count"] == repair["unsupported_claim_count"] == 1

@@ -34,10 +34,8 @@ from evals.validate import MANIFEST_PATH
 from rag.agent.openrouter_chat import OpenRouterChat
 from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError
-from rag.agent.gemini import Gemini
 from rag.agent.graph import corporate_financials
 from rag.agent.service import live_service
-from rag.agent.settings import GEMINI_MODEL_ID
 from rag.indexing.inputs import (
     ENV_PATH,
     INPUT_ROOT,
@@ -183,7 +181,6 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
     combined_answer = settings.get("COOKR_STUDIO_COMBINED_ANSWER") == "1"
     skip_partial_rewrite = settings.get("COOKR_STUDIO_SKIP_PARTIAL_REWRITE") == "1"
     warm_neon = settings.get("COOKR_STUDIO_WARM_NEON") == "1"
-    secondary_model = (settings.get("COOKR_STUDIO_SECONDARY_MODEL") or "").strip()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -216,15 +213,9 @@ def create_app(service_factory=live_service, *, upload_registry=None) -> FastAPI
         with app.state.setup_lock:
             if app.state.service is None:
                 with ExitStack() as setup:
-                    if secondary_model and not GEMINI_MODEL_ID.fullmatch(secondary_model):
-                        raise HTTPException(503, "Set COOKR_STUDIO_SECONDARY_MODEL to a Gemini model ID.")
-                    options = {"secondary_model": secondary_model} if secondary_model else {}
-                    service = setup.enter_context(service_factory(persistent=True, **options))
-                    if not isinstance(service.model, (Gemini, OpenRouterChat)):
-                        raise HTTPException(
-                            503,
-                            "Set CHAT_PROVIDER to gemini or openrouter and restart Studio.",
-                        )
+                    service = setup.enter_context(service_factory(persistent=True))
+                    if not isinstance(service.model, OpenRouterChat):
+                        raise HTTPException(503, "Cloud Studio requires OpenRouter chat.")
                     if not isinstance(service.threads, PostgresThreads):
                         raise HTTPException(503, "The demo requires the persistent Postgres chat store.")
                     host_value = conninfo_to_dict(service.threads.pool.conninfo).get("host")
@@ -521,7 +512,6 @@ def cloud_error(exc, request_id, telemetry):
         "model", "attempts", "validation_error_types", "validation_field_paths",
         "verification_length_field", "verification_expected_length",
         "verification_actual_length", "verification_shape_retry",
-        "failover_primary_http_status", "failover_secondary_http_status", "failover_model", "failover_outcome",
     )
     if failed_call:
         body["model_call"] = {key: failed_call[key] for key in call_fields if key in failed_call}
@@ -536,7 +526,7 @@ def cloud_error(exc, request_id, telemetry):
 
     if provider:
         attempt_fields = (
-            "attempt", "model", "http_status", "timeout_ms", "provider_code", "provider_reason", "field_violations",
+            "attempt", "http_status", "timeout_ms",
         )
         body["provider"] = {
             key: provider[key] for key in ("schema_name", "schema_sha256") if key in provider

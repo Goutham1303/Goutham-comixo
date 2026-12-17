@@ -9,13 +9,13 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from google.genai.errors import ServerError
 from pydantic import ValidationError
 
 from evals.validate import GOLDEN_PATH, MANIFEST_PATH, read_manifest
 from rag.agent.contracts import Assessment, ChatRequest, Draft, Message
 from rag.agent.errors import ChatError
-from rag.agent.gemini import Gemini, provider_schema
+from rag.agent.openrouter_chat import OpenRouterChat
+from rag.agent.provider_support import provider_schema
 from rag.agent.service import ChatService
 from rag.agent.settings import chat_settings
 from rag.api.main import create_app
@@ -94,6 +94,16 @@ class Models:
             value = {"supported": [self.scenario not in {"unsupported_claim", "injection"}],
                      "covered": [True], "missing_parts_are_requests": True}
         return schema.model_validate(value)
+
+
+def fixture_openrouter(respond, timeout=12, retries=0):
+    def post(path, **kwargs):
+        return httpx.Response(
+            200, request=httpx.Request("POST", "https://openrouter.ai/api/v1/" + path),
+            json={"choices": [{"finish_reason": "stop", "message": {"content": respond(**kwargs)}}]},
+        )
+
+    return OpenRouterChat(SimpleNamespace(post=post), "fixture", timeout, retries)
 
 
 def service(scenario="answer", model=None):
@@ -186,11 +196,8 @@ def test_verify_observation_metadata(first):
                     assert "return a full verdict with the exact expected_lengths" in instructions
                     assert {key: value for key, value in data.items() if key != "prior_length_mismatches"} == verify_payloads[0]
                     if first == "shape_retry_malformed":
-                        sdk = SimpleNamespace(models=SimpleNamespace(
-                            generate_content=lambda **_: SimpleNamespace(text="{", usage_metadata=None),
-                        ))
                         turn.calls.pop()
-                        return Gemini(sdk, "fixture", "fixture", 12, 0).ask(stage, instructions, schema, data, turn)
+                        return fixture_openrouter(lambda **_: "{").ask(stage, instructions, schema, data, turn)
                     if first != "shape_recovers":
                         return schema.model_validate({
                             **value.model_dump(), field: [True] * actual,
@@ -258,23 +265,20 @@ def test_verify_observation_metadata(first):
     (json.dumps({"supported": ["PRIVATE_RESPONSE"], "covered": [True], "PRIVATE_KEY": FACT}),
      ["bool_type", "extra_forbidden", "missing"], ["missing_parts_are_requests", "supported[0]"]),
 ])
-def test_gemini_verify_parse_diagnostics_are_sanitized(monkeypatch, raw, types, paths):
+def test_openrouter_verify_parse_diagnostics_are_sanitized(monkeypatch, raw, types, paths):
     spans = []
 
     def observe(**kwargs):
         spans.append(kwargs)
         return SimpleNamespace(id="fixture", end=lambda: None)
 
-    sdk = SimpleNamespace(models=SimpleNamespace(
-        generate_content=lambda **_: SimpleNamespace(text=raw, usage_metadata=None),
-    ))
-    gemini = Gemini(sdk, "fixture", "fixture", 12, 0)
+    adapter = fixture_openrouter(lambda **_: raw)
     chat, _, model = service()
     original_ask = model.ask
 
     def ask(stage, instruction, schema, data, turn):
         if stage == "verify":
-            return gemini.ask(stage, instruction, schema, data, turn)
+            return adapter.ask(stage, instruction, schema, data, turn)
         return original_ask(stage, instruction, schema, data, turn)
 
     chat.tracer = SimpleNamespace(start_observation=observe)
@@ -649,10 +653,7 @@ def test_api_abstention_and_malformed_output_are_distinct_and_trace_failure_is_i
 
     chat.tracer = BrokenTracer()
     assert client.post("/v1/chat", json={"question": "Where is my order?"}, headers=token).status_code == 200
-    sdk = SimpleNamespace(models=SimpleNamespace(
-        generate_content=lambda **_: SimpleNamespace(text="{", usage_metadata=None),
-    ))
-    chat.model = Gemini(sdk, "generation", "grading", 12, 0)
+    chat.model = fixture_openrouter(lambda **_: "{")
     result = client.post("/v1/chat", json={"question": "Where is my order?"}, headers=token)
     assert result.status_code == 502 and result.json()["error"] == "invalid_model_response"
 
@@ -684,20 +685,19 @@ def test_same_request_id_on_other_threads_uses_new_evidence_ids():
     assert model.last_draft_id != stale
 
 
-def test_gemini_log_omits_raw_sdk_error(capsys):
+def test_openrouter_log_omits_raw_sdk_error(capsys):
     secret = "synthetic-credential-from-sdk"
 
     def fail(**kwargs):
-        raise ServerError(503, {"error": {"message": secret, "status": "UNAVAILABLE"}})
+        httpx.Response(503, text=secret, request=httpx.Request("POST", "https://example.invalid")).raise_for_status()
 
-    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=fail))
-    model = Gemini(sdk, "gemini-3.5-flash-lite", "gemini-3.5-flash-lite", 12, 0)
+    model = fixture_openrouter(fail)
     chat, _, _ = service(model=model)
     with pytest.raises(ChatError) as error:
         chat.run("owner", ChatRequest(question="Question for fixture"), uuid4())
 
     captured = capsys.readouterr()
-    assert "[Gemini timing] assess / gemini-3.5-flash-lite / attempt 1" in captured.out
+    assert "[OpenRouter timing] assess / fixture / attempt 1" in captured.out
     assert "HTTP 503" in captured.out
     assert secret not in captured.out + captured.err + str(error.value)
     diagnostic = getattr(error.value, "provider_diagnostic", None)
@@ -708,13 +708,13 @@ def test_gemini_log_omits_raw_sdk_error(capsys):
 def test_process_settings_override_dotenv(tmp_path, monkeypatch):
     env_file = tmp_path / ".env"
     env_file.write_text(
-        "GEMINI_GENERATION_MODEL=gemini-fixture\n"
-        "GEMINI_GRADING_MODEL=gemini-fixture\n"
+        "OPENROUTER_API_KEY=local-fixture\n"
+        "OPENROUTER_CHAT_MODEL=google/gemini-3.5-flash-lite\n"
         "CHAT_DEADLINE_SECONDS=45\n"
         "REQUEST_TIMEOUT_SECONDS=30\n",
         encoding="utf-8",
     )
-    names = ("GEMINI_GENERATION_MODEL", "GEMINI_GRADING_MODEL", "CHAT_DEADLINE_SECONDS",
+    names = ("OPENROUTER_API_KEY", "OPENROUTER_CHAT_MODEL", "CHAT_PROVIDER", "CHAT_DEADLINE_SECONDS",
              "REQUEST_TIMEOUT_SECONDS", "CHAT_PROVIDER_TIMEOUT_SECONDS")
     for name in names:
         monkeypatch.delenv(name, raising=False)
@@ -731,7 +731,7 @@ def test_process_settings_override_dotenv(tmp_path, monkeypatch):
     assert chat_settings(read_environment(env_file), persistent=False).deadline == 30
 
 
-def test_gemini_transport_retry_is_redacted_and_does_not_rewrite(monkeypatch):
+def test_openrouter_transport_retry_is_redacted_and_does_not_rewrite(monkeypatch):
     calls = []
 
     def fail(**kwargs):
@@ -741,8 +741,7 @@ def test_gemini_transport_retry_is_redacted_and_does_not_rewrite(monkeypatch):
         response.raise_for_status()
 
     monkeypatch.setattr("rag.indexing.providers.sleep", lambda _: None)
-    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=fail))
-    chat, retrieval, _ = service(model=Gemini(sdk, "generation", "grading", 12, 1))
+    chat, retrieval, _ = service(model=fixture_openrouter(fail, retries=1))
     stats = {}
     with pytest.raises(ChatError) as error:
         chat.run("owner", ChatRequest(question="Question for fixture"), uuid4(), telemetry=stats)
@@ -753,9 +752,9 @@ def test_gemini_transport_retry_is_redacted_and_does_not_rewrite(monkeypatch):
 
 @pytest.mark.parametrize(("status", "remaining", "expected_code", "retryable", "delays"), [
     (400, 12.0, "provider_invalid_request", False, []),
-    (503, 10.25, "deadline_exceeded", True, [0.5]),
+    (503, 1.25, "provider_failure", True, []),
 ])
-def test_gemini_does_not_retry_terminal_or_low_budget_failure(monkeypatch, status, remaining, expected_code, retryable, delays):
+def test_openrouter_does_not_retry_terminal_or_low_budget_failure(monkeypatch, status, remaining, expected_code, retryable, delays):
     calls, sleeps = [], []
     now = 0.0
 
@@ -771,11 +770,10 @@ def test_gemini_does_not_retry_terminal_or_low_budget_failure(monkeypatch, statu
         sleeps.append(seconds)
         now += seconds
 
-    for module in ("gemini", "graph", "service"):
+    for module in ("openrouter_chat", "graph", "service"):
         monkeypatch.setattr(f"rag.agent.{module}.monotonic", lambda: now)
     monkeypatch.setattr("rag.indexing.providers.sleep", backoff)
-    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=fail))
-    chat, retrieval, _ = service(model=Gemini(sdk, "generation", "grading", 12, 3))
+    chat, retrieval, _ = service(model=fixture_openrouter(fail, retries=3))
     stats = {}
     with pytest.raises(ChatError) as error:
         chat.run("owner", ChatRequest(question="Question for fixture"), uuid4(), deadline=remaining, telemetry=stats)
@@ -787,69 +785,21 @@ def test_gemini_does_not_retry_terminal_or_low_budget_failure(monkeypatch, statu
 
 
 @pytest.mark.parametrize(("timeout", "remaining", "expected_milliseconds"), [
-    (12, 9.999, None), (12, 10.0, 10000), (9, 20.0, None), (12, 20.0, 12000),
+    (12, 9.999, 9999), (12, 10.0, 10000), (9, 20.0, 9000), (12, 20.0, 12000),
 ])
-def test_gemini_effective_timeout_boundary(monkeypatch, timeout, remaining, expected_milliseconds):
+def test_openrouter_effective_timeout_boundary(monkeypatch, timeout, remaining, expected_milliseconds):
     calls = []
 
-    def respond(*, config, **kwargs):
-        calls.append(config.http_options.timeout)
-        return SimpleNamespace(text="{}", usage_metadata=None)
+    def respond(*, timeout, **kwargs):
+        calls.append(int(timeout * 1000))
+        return "{}"
 
-    for module in ("gemini", "graph", "service"):
+    for module in ("openrouter_chat", "graph", "service"):
         monkeypatch.setattr(f"rag.agent.{module}.monotonic", lambda: 0.0)
-    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=respond))
-    chat, _, _ = service(model=Gemini(sdk, "generation", "grading", timeout, 0))
+    chat, _, _ = service(model=fixture_openrouter(respond, timeout=timeout))
     with pytest.raises(ChatError) as error:
         chat.run("owner", ChatRequest(question="Question for fixture"), uuid4(), deadline=remaining)
-    if expected_milliseconds is None:
-        assert not calls and error.value.code == "deadline_exceeded"
-    else:
-        assert calls == [expected_milliseconds] and error.value.code == "invalid_model_response"
-
-
-@pytest.mark.parametrize(("retries", "remaining", "skip_reason"), [(1, 10.25, "skipped_deadline"), (0, 12.0, None)])
-def test_gemini_failover_needs_retry_budget_and_time(monkeypatch, retries, remaining, skip_reason):
-    models = []
-
-    def fail(*, model, **kwargs):
-        models.append(model)
-        httpx.Response(503, request=httpx.Request("POST", "https://example.invalid")).raise_for_status()
-
-    for module in ("gemini", "graph", "service"):
-        monkeypatch.setattr(f"rag.agent.{module}.monotonic", lambda: 0.0)
-    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=fail))
-    chat, _, _ = service(model=Gemini(sdk, "generation", "grading", 12, retries, secondary_model="secondary"))
-    telemetry = {}
-    with pytest.raises(ChatError, match="HTTP 503"):
-        chat.run("owner", ChatRequest(question="Question for fixture"), uuid4(), deadline=remaining, telemetry=telemetry)
-    assert models == ["grading"]
-    assert telemetry["model_calls"][0].get("failover_outcome") == skip_reason
-
-
-def test_gemini_rechecks_timeout_after_failover_delay(monkeypatch):
-    now = 0.0
-    models = []
-
-    def fail(*, model, **kwargs):
-        models.append(model)
-        httpx.Response(503, request=httpx.Request("POST", "https://example.invalid")).raise_for_status()
-
-    def backoff(seconds):
-        nonlocal now
-        assert seconds == 0.5
-        now += 0.6
-
-    for module in ("gemini", "graph", "service"):
-        monkeypatch.setattr(f"rag.agent.{module}.monotonic", lambda: now)
-    monkeypatch.setattr("rag.agent.gemini.sleep", backoff)
-    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=fail))
-    chat, _, _ = service(model=Gemini(sdk, "generation", "grading", 12, 1, secondary_model="secondary"))
-    stats = {}
-    with pytest.raises(ChatError) as error:
-        chat.run("owner", ChatRequest(question="Question for fixture"), uuid4(), deadline=10.5, telemetry=stats)
-    assert error.value.code == "deadline_exceeded" and models == ["grading"]
-    assert [call["attempts"] for call in stats["model_calls"]] == [1, 0]
+    assert calls == [expected_milliseconds] and error.value.code == "invalid_model_response"
 
 
 def test_rider_diagnostic_reports_assessment_length_without_rejected_text(monkeypatch, capsys, caplog):
@@ -861,14 +811,13 @@ def test_rider_diagnostic_reports_assessment_length_without_rejected_text(monkey
         return SimpleNamespace(id="fixture", end=lambda: None)
 
     def overlong_response(**kwargs):
-        return SimpleNamespace(text=json.dumps({
+        return json.dumps({
             "outcome": "partial_answer", "clarification": "",
             "supported_facts": [{"statement": rejected, "evidence_ids": ["fixture"]}],
             "requested_details": [{"detail": "coverage limit", "status": "missing"}],
-        }), usage_metadata=None)
+        })
 
-    adapter = Gemini(SimpleNamespace(models=SimpleNamespace(generate_content=overlong_response)),
-                     "fixture", "fixture", 12, 0)
+    adapter = fixture_openrouter(overlong_response)
     chat, _, _ = service()
     chat.tracer = SimpleNamespace(start_observation=observe)
     original_ask = chat.model.ask
@@ -895,11 +844,11 @@ def test_rider_diagnostic_reports_assessment_length_without_rejected_text(monkey
     assert all("PRIVATE_ASSESSMENT_STATEMENT" not in text
                for text in (output, response.text, str(caught.value), json.dumps(observations), caplog.text))
     default_output = capsys.readouterr().out
-    assert "[Cookr timing]" in default_output and "[Gemini timing]" in default_output
+    assert "[Cookr timing]" in default_output and "[OpenRouter timing]" in default_output
     assert "supported_facts" not in default_output and "PRIVATE_ASSESSMENT_STATEMENT" not in default_output
 
 
-def test_gemini_schema_keeps_shape_while_local_validation_enforces_bounds():
+def test_openrouter_schema_keeps_shape_while_local_validation_enforces_bounds():
     transmitted = provider_schema(Draft)
     assert isinstance(transmitted, dict)
     assert "$defs" in transmitted and transmitted["required"] == ["claims"]
@@ -961,10 +910,9 @@ def test_assessment_failure_after_rewrite(scenario, failure_code, expired, falls
         if status:
             httpx.Response(status, text="PRIVATE_RESPONSE",
                            request=httpx.Request("POST", "https://example.invalid")).raise_for_status()
-        return SimpleNamespace(text=malformed, usage_metadata=None)
+        return malformed
 
-    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=respond))
-    gemini = Gemini(sdk, "fixture", "fixture", 12, 0)
+    adapter = fixture_openrouter(respond)
     chat, retrieval, model = service(scenario)
     original_ask = model.ask
 
@@ -977,7 +925,7 @@ def test_assessment_failure_after_rewrite(scenario, failure_code, expired, falls
                     monkeypatch.setattr("rag.agent.graph.monotonic", lambda: turn.deadline)
                     raise ChatError(failure_code, 503, "Fixture failure.", retryable=True)
                 if status or failure_code == "invalid_model_response":
-                    return gemini.ask(stage, instruction, schema, data, turn)
+                    return adapter.ask(stage, instruction, schema, data, turn)
                 raise ChatError(failure_code, 504, "Fixture failure.", retryable=True)
             original_ids.extend(ids)
         if stage == "generate":
@@ -1138,8 +1086,6 @@ def test_client_times_out_before_blocked_worker_releases_thread(monkeypatch):
 def test_focused_report_preserves_redacted_generation_attempts(statuses, tmp_path, monkeypatch, capsys):
     import hashlib
 
-    from google.genai.errors import APIError
-
     from evals import chat_live
 
     calls = []
@@ -1148,29 +1094,19 @@ def test_focused_report_preserves_redacted_generation_attempts(statuses, tmp_pat
     private_passage = "private PDF passage"
     private_key = "synthetic-api-key"
 
-    def fail(*, model, contents, config):
+    def fail(*, json, timeout):
         status = statuses[len(calls)]
-        calls.append(config)
-        raise APIError(status, {"error": {
-            "code": status, "status": "INVALID_ARGUMENT" if status == 400 else "UNAVAILABLE",
-            "message": private_question + private_key, "details": [
-                {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "BAD_REQUEST",
-                 "metadata": {"key": private_key}},
-                {"@type": "type.googleapis.com/google.rpc.BadRequest", "fieldViolations": [
-                    {"field": "generationConfig.responseJsonSchema", "description": private_passage},
-                    {"field": private_key, "description": secret},
-                ]},
-            ],
-        }})
+        calls.append(timeout)
+        httpx.Response(status, text=private_question + private_key,
+                       request=httpx.Request("POST", "https://example.invalid")).raise_for_status()
 
-    sdk = SimpleNamespace(models=SimpleNamespace(generate_content=fail))
-    gemini = Gemini(sdk, "generation", "grading", 12, 3)
+    adapter = fixture_openrouter(fail, retries=3)
     chat, _, model = service()
     ask = model.ask
 
     def dispatch(stage, instruction, schema, data, turn):
         if stage == "generate":
-            return gemini.ask(stage, secret, schema, {"question": private_question, "evidence": private_passage}, turn)
+            return adapter.ask(stage, secret, schema, {"question": private_question, "evidence": private_passage}, turn)
         return ask(stage, instruction, schema, data, turn)
 
     def offline_process(requests, environment):
@@ -1197,19 +1133,11 @@ def test_focused_report_preserves_redacted_generation_attempts(statuses, tmp_pat
     diag = body["provider_diagnostic"]
     assert len(calls) == len(statuses)
     assert diag["schema_name"] == "Draft" and diag["stage"] == "generate"
-    expected_hash = hashlib.sha256(json.dumps(provider_schema(Draft), sort_keys=True, separators=(",", ":")).encode())
+    expected_hash = hashlib.sha256(json.dumps(provider_schema(Draft), sort_keys=True).encode())
     assert diag["schema_sha256"] == expected_hash.hexdigest()
-    assert diag["contents_utf8_bytes"] == len(json.dumps({"question": private_question, "evidence": private_passage}))
-    assert diag["instruction_utf8_bytes"] == len(secret)
     assert [a["http_status"] for a in diag["attempts"]] == statuses
-    for i, (attempt, config) in enumerate(zip(diag["attempts"], calls, strict=True)):
-        assert attempt["attempt"] == i + 1
-        assert attempt["provider_code"] == ("INVALID_ARGUMENT" if statuses[i] == 400 else "UNAVAILABLE")
-        assert attempt["provider_reason"] == "BAD_REQUEST"
-        assert attempt["field_violations"] == ["generationConfig.responseJsonSchema"]
-        assert attempt["thinking_level"] == "LOW" and attempt["max_output_tokens"] == 2500
-        assert attempt["response_mime_type"] == "application/json"
-        assert 10000 <= attempt["timeout_ms"] == config.http_options.timeout <= 12000
+    for i, (attempt, timeout) in enumerate(zip(diag["attempts"], calls, strict=True), 1):
+        assert attempt["attempt"] == i and attempt["timeout_ms"] == int(timeout * 1000)
 
 
 @pytest.mark.parametrize(("question", "allowed", "outside", "restricted"), [

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from time import monotonic
 from uuid import uuid4
@@ -9,16 +10,16 @@ from rag.agent.contracts import Rewrite
 from rag.agent.errors import ChatError
 from rag.agent.graph import Turn
 from rag.agent.openrouter_chat import OPENROUTER_BASE_URL, OpenRouterChat
-from rag.agent.settings import chat_provider_settings
+from rag.agent.settings import chat_settings
 
 
 @pytest.mark.parametrize("model", ["google/gemini-3.8-flash", "anthropic/claude-haiku-4.5"])
 def test_openrouter_request_retries_and_logs_safe_status(model, monkeypatch, capsys):
     monkeypatch.setattr("rag.indexing.providers.sleep", lambda _: None)
-    provider, key, configured_model = chat_provider_settings({
+    config = chat_settings({
         "CHAT_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "fixture-key", "OPENROUTER_CHAT_MODEL": model,
-    })
-    assert provider == "openrouter"
+    }, persistent=False)
+    assert "fixture-key" not in repr(config)
     requests = []
 
     def respond(request):
@@ -37,9 +38,9 @@ def test_openrouter_request_retries_and_logs_safe_status(model, monkeypatch, cap
                          "message": {"role": "assistant", "content": '{"query":"fixture rewrite"}'}}],
         })
 
-    with httpx.Client(base_url=OPENROUTER_BASE_URL, headers={"Authorization": f"Bearer {key}"},
+    with httpx.Client(base_url=OPENROUTER_BASE_URL, headers={"Authorization": f"Bearer {config.api_key}"},
                       transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenRouterChat(client, configured_model, 12, 1)
+        adapter = OpenRouterChat(client, config.model, 12, 1)
         turn = Turn(adapter, None, uuid4(), uuid4(), monotonic() + 30, debug_calls={})
         result = turn.ask("rewrite", "Rewrite the query", Rewrite, {"question": "PRIVATE_PROMPT"})
     assert result.query == "fixture rewrite"
@@ -69,3 +70,39 @@ def test_openrouter_rejects_incomplete_payloads_without_exposing_provider_messag
             turn.ask("rewrite", "Rewrite the query", Rewrite, {"question": "Fixture"})
     assert error.value.code == "invalid_model_response"
     assert "PRIVATE_PROVIDER_ERROR" not in str(error.value) + capsys.readouterr().out
+
+
+@pytest.mark.parametrize("override", [
+    {"CHAT_PROVIDER": "gemini"},
+    {"OPENROUTER_API_KEY": ""},
+    {"OPENROUTER_CHAT_MODEL": ""},
+])
+def test_chat_requires_openrouter_credentials_and_model(override):
+    values = {"OPENROUTER_API_KEY": "fixture-key", "OPENROUTER_CHAT_MODEL": "google/gemini-3.5-flash-lite"}
+    with pytest.raises(ChatError) as error:
+        chat_settings({**values, **override}, persistent=False)
+    assert error.value.code == "chat_configuration" and "fixture-key" not in str(error.value)
+
+
+def test_local_studio_uses_openrouter_without_embedding_credentials(monkeypatch):
+    from cookr_studio.app import default_model
+    from rag.agent import settings
+
+    monkeypatch.setattr(settings, "settings_values", lambda: {
+        "OPENROUTER_API_KEY": "fixture-key",
+        "OPENROUTER_CHAT_MODEL": "google/gemini-3.5-flash-lite",
+    })
+
+    client_factory = httpx.Client
+    mock_transport = httpx.MockTransport(lambda _: httpx.Response(500))
+    monkeypatch.setattr("rag.agent.openrouter_chat.httpx.Client",
+                        lambda **kwargs: client_factory(**kwargs, transport=mock_transport))
+
+    async def exercise():
+        async with default_model() as (adapter, config):
+            assert isinstance(adapter, OpenRouterChat) and adapter.model == config.model
+            assert adapter.client.headers["authorization"] == "Bearer fixture-key"
+            assert not adapter.client.is_closed
+        assert adapter.client.is_closed
+
+    asyncio.run(exercise())

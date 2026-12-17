@@ -1,7 +1,6 @@
 """SDK adapters with bounded retries and redacted diagnostics."""
 
 import math
-import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -59,68 +58,6 @@ def provider_failure(exc):
     return "unexpected provider response or client configuration error", False
 
 
-# Only known protocol identifiers can leave the provider boundary.
-_RPC_CODES = frozenset("""
-    OK CANCELLED UNKNOWN INVALID_ARGUMENT DEADLINE_EXCEEDED NOT_FOUND ALREADY_EXISTS
-    PERMISSION_DENIED RESOURCE_EXHAUSTED FAILED_PRECONDITION ABORTED OUT_OF_RANGE
-    UNIMPLEMENTED INTERNAL UNAVAILABLE DATA_LOSS UNAUTHENTICATED
-""".split())
-_ERROR_REASONS = _RPC_CODES | {"API_KEY_INVALID", "RATE_LIMIT_EXCEEDED", "QUOTA_EXCEEDED",
-                              "SERVICE_DISABLED", "MODEL_NOT_FOUND", "BAD_REQUEST", "FIELD_VIOLATION"}
-_FIELD_NAMES = frozenset("""
-    generate_content_request generateContentRequest generation_config generationConfig
-    response_json_schema responseJsonSchema response_schema responseSchema response_mime_type responseMimeType
-    thinking_config thinkingConfig thinking_level thinkingLevel thinking_budget thinkingBudget
-    max_output_tokens maxOutputTokens contents parts text system_instruction systemInstruction model
-    properties items required type $defs $ref additionalProperties claims sources quote evidence_id
-    Claim Excerpt anyOf enum
-""".split())
-
-
-def gemini_failure_details(exc):
-    reason, _ = provider_failure(exc)
-    result = {
-        "http_status": int(reason[5:]) if reason.startswith("HTTP ") else None,
-        "provider_code": None,
-        "provider_reason": None,
-        "field_violations": [],
-    }
-
-    if not isinstance(exc, errors.APIError):
-        return result
-
-    if isinstance(exc.status, str) and exc.status in _RPC_CODES:
-        result["provider_code"] = exc.status
-
-    payload = exc.details if isinstance(exc.details, dict) else {}
-    error = payload.get("error", payload)
-    details = error.get("details") if isinstance(error, dict) else None
-
-    for item in details if isinstance(details, list) else ():
-        if not isinstance(item, dict):
-            continue
-
-        if item.get("@type") == "type.googleapis.com/google.rpc.ErrorInfo":
-            value = item.get("reason")
-            if isinstance(value, str) and value in _ERROR_REASONS:
-                result["provider_reason"] = value
-
-        if item.get("@type") != "type.googleapis.com/google.rpc.BadRequest":
-            continue
-
-        violations = item.get("fieldViolations", [])
-        for violation in violations if isinstance(violations, list) else ():
-            path = violation.get("field") if isinstance(violation, dict) else None
-            if not isinstance(path, str) or len(path) > 256:
-                continue
-
-            names = re.sub(r"\[[0-9]{1,3}\]", "", path).split(".")
-            if all(name in _FIELD_NAMES for name in names) and len(result["field_violations"]) < 16:
-                result["field_violations"].append(path)
-
-    return result
-
-
 def remaining_budget():
     guard = PROVIDER_GUARD.get()
     return guard() if guard else None
@@ -157,7 +94,7 @@ def retry_delay(exc):
 PAUSE_ON_THROTTLE = ContextVar("pause_on_throttle", default=False)
 
 
-def provider_call(operation, action, retries, *, hint=None, stop_on=()):
+def provider_call(operation, action, retries, *, hint=None):
     guard = PROVIDER_GUARD.get()
     for attempt in range(retries + 1):
         if guard is not None:
@@ -171,7 +108,7 @@ def provider_call(operation, action, retries, *, hint=None, stop_on=()):
             remaining = guard() if guard is not None and reason != "HTTP 400" else None
             delay = retry_delay(exc)
             backoff = max(min(0.5 * 2**attempt, 2), delay or 0)
-            if (not transient or reason in stop_on or attempt == retries or backoff > 2
+            if (not transient or attempt == retries or backoff > 2
                     or (remaining is not None and remaining - backoff < MIN_RETRY_WINDOW_SECONDS)
                     or (reason == "HTTP 429" and PAUSE_ON_THROTTLE.get())):
                 suffix = f"; {hint}" if hint else ""

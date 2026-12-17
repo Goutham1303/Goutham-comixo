@@ -6,7 +6,6 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from time import monotonic, time_ns
 
-import httpx
 from langfuse import Langfuse
 from langgraph.errors import GraphRecursionError
 from psycopg import Error
@@ -15,11 +14,10 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from evals.validate import MANIFEST_PATH
 from rag.agent.errors import ChatError, deadline_error
-from rag.agent.gemini import Gemini, service_provider_error
 from rag.agent.graph import Turn, answer
-from rag.agent.openrouter_chat import OPENROUTER_BASE_URL, OpenRouterChat
+from rag.agent.openrouter_chat import openrouter_chat
+from rag.agent.provider_support import service_provider_error
 from rag.agent.settings import (
-    chat_provider_settings,
     chat_settings,
     langfuse_settings,
     settings_values,
@@ -177,10 +175,6 @@ class ChatService:
                         ).end()
                 for index, call in enumerate(turn.calls):
                     call_meta = {"attempts": call["attempts"], "retries": max(0, call["attempts"] - 1)}
-                    for key in ("failover_primary_http_status", "failover_secondary_http_status",
-                                "failover_model", "failover_outcome"):
-                        if key in call:
-                            call_meta[key] = call[key]
                     if call["stage"] in {"assess", "assess_generate", "verify"}:
                         for key in ("validation_error_types", "validation_field_paths"):
                             if key in call:
@@ -309,11 +303,10 @@ class ChatService:
 
 
 @contextmanager
-def live_service(*, persistent=True, threads=None, secondary_model=None):
+def live_service(*, persistent=True, threads=None):
     suppress_provider_logs()
     values = settings_values()
     chat = chat_settings(values, persistent=persistent)
-    provider, provider_api_key, provider_model_id = chat_provider_settings(values)
     search = load_search_settings(ENV_PATH, live=True, require_voyage=False)
     index = replace(search.index, timeout=chat.provider_timeout, retries=chat.retries)
     search = replace(search, index=index)
@@ -344,22 +337,7 @@ def live_service(*, persistent=True, threads=None, secondary_model=None):
                 stack.callback(tracer.shutdown)
             except Exception:  # noqa: BLE001 - tracing is optional to answer delivery
                 tracer = None
-        if provider == "openrouter":
-            client = stack.enter_context(httpx.Client(
-                base_url=OPENROUTER_BASE_URL,
-                headers={"Authorization": f"Bearer {provider_api_key}"},
-                follow_redirects=False,
-            ))
-            model = OpenRouterChat(client, provider_model_id, chat.provider_timeout, chat.retries)
-        else:
-            model = Gemini(
-                gemini,
-                chat.generate,
-                chat.grade,
-                chat.provider_timeout,
-                chat.retries,
-                secondary_model=secondary_model,
-            )
+        model = stack.enter_context(openrouter_chat(chat))
 
         yield ChatService(
             threads,

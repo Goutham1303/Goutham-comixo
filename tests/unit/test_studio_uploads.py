@@ -16,7 +16,6 @@ from qdrant_client import models
 from cookr_studio import cloud_demo
 from cookr_studio.search import DocumentSearch
 from evals.validate import CORPUS_DIR
-from rag.agent.gemini import Gemini
 from rag.agent.openrouter_chat import OpenRouterChat
 from rag.agent.service import ChatService
 from rag.indexing.inputs import IndexContract, IndexingError, Settings
@@ -118,9 +117,9 @@ class FakeQdrant:
 
 @pytest.fixture
 def studio_uploads(monkeypatch, request):
-    for flag in ("WARM_NEON", "COMBINED_ANSWER", "SKIP_PARTIAL_REWRITE", "SECONDARY_MODEL"):
+    for flag in ("WARM_NEON", "COMBINED_ANSWER", "SKIP_PARTIAL_REWRITE"):
         monkeypatch.delenv("COOKR_STUDIO_" + flag, raising=False)
-    fixture_mode = getattr(request, "param", "Gemini")
+    fixture_mode = getattr(request, "param", "OpenRouter Gemini")
     if fixture_mode == "Company":
         monkeypatch.setenv("COOKR_STUDIO_COMPANIES", json.dumps({
             hashlib.sha256(COMPANY_DOC).hexdigest(): "Northwind Labs",
@@ -137,8 +136,8 @@ def studio_uploads(monkeypatch, request):
         embeddings.append((config.task_type, contents))
         return SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0] * 768) for _ in contents])
 
-    def generate_content(*, contents, **kwargs):
-        instructions.append(kwargs.get("system") or kwargs["config"].system_instruction)
+    def generate_content(*, contents, system):
+        instructions.append(system)
         data = json.loads(contents)
         if "company_name" in data:
             calls.append("scope")
@@ -170,7 +169,7 @@ def studio_uploads(monkeypatch, request):
                       "supported_facts": facts, "requested_details": []}
         return SimpleNamespace(text=json.dumps(result), usage_metadata=None)
 
-    gemini = SimpleNamespace(models=SimpleNamespace(embed_content=embed_content, generate_content=generate_content))
+    gemini = SimpleNamespace(models=SimpleNamespace(embed_content=embed_content))
     uploads = UploadIndex(qdrant, gemini, SearchSettings(Settings(IndexContract(), 12, 0, None, None, None)))
     threads = MemoryThreads()
     monkeypatch.setattr(
@@ -187,21 +186,17 @@ def studio_uploads(monkeypatch, request):
                 "source_text": "Cookr names Praba as CEO.", "chunk_text": "Cookr names Praba as CEO.",
             }]).hybrid(question, fusion=fusion)
 
-    text_provider = "OpenRouter" if fixture_mode.startswith("OpenRouter") else "Gemini"
-    if text_provider == "OpenRouter":
-        def complete(path, *, json, timeout):
-            assert path == "chat/completions" and 0 < timeout <= 12
-            assert json["provider"] == {"require_parameters": True}
-            assert json["response_format"]["json_schema"]["strict"]
-            system, user = json["messages"]
-            response = generate_content(contents=user["content"], system=system["content"])
-            return httpx.Response(200, request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
-                                  json={"choices": [{"finish_reason": "stop", "message": {"content": response.text}}]})
+    def complete(path, *, json, timeout):
+        assert path == "chat/completions" and 0 < timeout <= 12
+        assert json["provider"] == {"require_parameters": True}
+        assert json["response_format"]["json_schema"]["strict"]
+        system, user = json["messages"]
+        response = generate_content(contents=user["content"], system=system["content"])
+        return httpx.Response(200, request=httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions"),
+                              json={"choices": [{"finish_reason": "stop", "message": {"content": response.text}}]})
 
-        model = "anthropic/claude-haiku-4.5" if fixture_mode == "OpenRouter Claude" else "google/gemini-3.8-flash"
-        adapter = OpenRouterChat(SimpleNamespace(post=complete), model, 12, 0)
-    else:
-        adapter = Gemini(gemini, "fixture-generate", "fixture-verify", 12, 0)
+    model = "anthropic/claude-haiku-4.5" if fixture_mode == "OpenRouter Claude" else "google/gemini-3.8-flash"
+    adapter = OpenRouterChat(SimpleNamespace(post=complete), model, 12, 0)
 
     service = ChatService(threads, adapter,
                           PinnedRetriever, collection=cloud_demo.DEV_COLLECTION, tracer=object(), uploads=uploads,
@@ -314,7 +309,7 @@ def test_upload_size_limit_prevents_indexing(studio_uploads, monkeypatch):
     assert response.status_code == 413 and not studio_uploads.factory_calls
 
 
-@pytest.mark.parametrize("studio_uploads", ["Gemini", "OpenRouter Claude", "OpenRouter Gemini"], indirect=True)
+@pytest.mark.parametrize("studio_uploads", ["OpenRouter Claude", "OpenRouter Gemini"], indirect=True)
 def test_uploads_use_configured_provider_and_fail_closed(studio_uploads):
     studio = studio_uploads
     doc_id = upload(studio, "office.md", b"# Office\n\nThe office opens at nine.").json()["id"]
