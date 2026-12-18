@@ -36,6 +36,7 @@ from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError
 from rag.agent.graph import corporate_financials
 from rag.agent.service import live_service
+from rag.api.chat_progress import CHAT_PROGRESS
 from rag.indexing.inputs import (
     ENV_PATH,
     INPUT_ROOT,
@@ -57,16 +58,6 @@ DEV_COLLECTION = (
 )
 LOG = logging.getLogger(__name__)
 MODEL_STAGES = {"resolve", "assess", "rewrite", "generate", "assess_generate", "validate", "verify"}
-CHAT_PROGRESS = {
-    "resolve": "Checking your request…",
-    "scope": "Checking your request…",
-    "retrieve": "Searching the document…",
-    "assess": "Reviewing the evidence…",
-    "rewrite": "Refining the search…",
-    "generate": "Drafting the answer…",
-    "assess_generate": "Drafting from the evidence…",
-    "validate": "Checking the answer against the sources…",
-}
 DELIVERY_ROLE = "delivery-role"
 DELIVERY_ALIASES = re.compile(r"\b(?:drivers?|riders?|delivery[\s-]+partners?)(?:['’]s)?\b", re.IGNORECASE)
 COVERAGE_ALIASES = re.compile(r"\bcovers?\b", re.IGNORECASE)

@@ -16,6 +16,16 @@ evals/**
 deploy/**
 !deploy/runtime.py
 !deploy/index_job.py
+!cookr_widget/
+!cookr_widget/app.py
+!cookr_widget/static/
+!cookr_widget/static/*.html
+!cookr_widget/static/*.css
+!cookr_widget/static/*.js
+!cookr_studio/
+!cookr_studio/static/
+!cookr_studio/static/chat-renderer.js
+!cookr_studio/static/chat-stream.js
 
 **/__pycache__
 **/*.pyc

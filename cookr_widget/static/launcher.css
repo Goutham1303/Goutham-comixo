@@ -1,0 +1,54 @@
+[data-cookr-chat] {
+  --cookr-offset: clamp(12px, 2.2vw, 24px);
+  position: fixed;
+  right: max(var(--cookr-offset), env(safe-area-inset-right));
+  bottom: max(var(--cookr-offset), env(safe-area-inset-bottom));
+  z-index: 10000;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 12px;
+  font: 14px/1.2 "Inter", "Segoe UI", system-ui, sans-serif;
+  color: #fff;
+}
+[data-cookr-chat][hidden], [data-cookr-chat] [hidden] { display: none !important; }
+[data-cookr-chat] .cookr-chat-panel {
+  box-sizing: border-box;
+  width: min(400px, calc(100vw - 2 * var(--cookr-offset)));
+  height: min(646px, calc(100dvh - max(var(--cookr-offset), env(safe-area-inset-bottom)) - 76px));
+  border: 1px solid #3f695844;
+  border-radius: 20px;
+  overflow: hidden;
+  background: #f7f8f3;
+  box-shadow: 0 24px 70px #142c2840, 0 5px 18px #1c383017;
+}
+[data-cookr-chat] iframe { display: block; width: 100%; height: 100%; border: 0; }
+[data-cookr-chat] .cookr-chat-launcher {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 51px;
+  padding: 8px 18px 8px 9px;
+  border: 1px solid #234d3e;
+  border-radius: 999px;
+  background: #143c32;
+  color: #fff;
+  box-shadow: 0 8px 25px #143c3240;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+[data-cookr-chat] .cookr-chat-launcher:hover { background: #205645; }
+[data-cookr-chat] .cookr-chat-launcher:focus-visible { outline: 3px solid #6b9363; outline-offset: 3px; }
+[data-cookr-chat] .cookr-chat-mark {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: #daedb2;
+  color: #143c32;
+}
+[data-cookr-chat] .cookr-chat-mark::before { content: "✳"; font-size: 19px; }
+[data-cookr-chat] .cookr-chat-launcher[aria-expanded="true"] .cookr-chat-mark::before { content: "×"; font-size: 23px; }

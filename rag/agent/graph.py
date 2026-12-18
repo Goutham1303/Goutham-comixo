@@ -645,6 +645,8 @@ def finish(state, turn):
     elif state.get("clarification"):
         outcome = "clarification"
         presentation.message = state["clarification"]
+        if turn.scope_enabled and has_restricted_health(presentation.message):
+            presentation.message = "Which meal or ingredient are you asking about?"
     elif not state.get("valid"):
         outcome = "insufficient_evidence"
         presentation.message = (

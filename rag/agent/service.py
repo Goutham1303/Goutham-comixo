@@ -221,7 +221,8 @@ class ChatService:
             return
 
     def run(self, owner, request, request_id, *, deadline=None, prior_turns=None, telemetry=None, local_diagnostic=None,
-            combined_answer=False, skip_partial_rewrite=False, retriever_factory=None, company_name=None, on_stage=None):
+            combined_answer=False, skip_partial_rewrite=False, retriever_factory=None,
+            company_name=None, on_stage=None, record_scope_excerpts=True):
         deadline = deadline if deadline is not None else monotonic() + self.deadline
         if deadline <= monotonic():
             raise deadline_error()
@@ -263,7 +264,8 @@ class ChatService:
                 mark("graph")
                 thread.commit(
                     request.question, history, result, turn.guard,
-                    scope_reasons=turn.scope_reasons, flagged_parts=turn.flagged_parts,
+                    scope_reasons=turn.scope_reasons,
+                    flagged_parts=turn.flagged_parts if record_scope_excerpts else (),
                 )
                 mark("checkpoint_write")
                 # For Postgres, failure here rolls the receipt and checkpoint back together.
