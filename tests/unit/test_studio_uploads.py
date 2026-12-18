@@ -38,7 +38,8 @@ def make_pdf(sentence=None):
 
 
 class FakeQdrant:
-    def __init__(self):
+    def __init__(self, collection=UPLOADS_COLLECTION):
+        self.collection = collection
         self.info = None
         self.points = {}
         self.searches = []
@@ -47,11 +48,11 @@ class FakeQdrant:
         self.foreign = None
 
     def collection_exists(self, name):
-        assert name == UPLOADS_COLLECTION
+        assert name == self.collection
         return self.info is not None
 
     def create_collection(self, name, *, vectors_config, sparse_vectors_config, metadata):
-        assert name == UPLOADS_COLLECTION
+        assert name == self.collection
         assert vectors_config["dense"].size == 768
         assert vectors_config["dense"].distance == models.Distance.COSINE
         assert sparse_vectors_config["bm25"].modifier == models.Modifier.IDF
@@ -61,17 +62,17 @@ class FakeQdrant:
         return True
 
     def get_collection(self, name):
-        assert name == UPLOADS_COLLECTION
+        assert name == self.collection
         return self.info
 
     def create_payload_index(self, name, field, *, field_schema, wait):
-        assert name == UPLOADS_COLLECTION and field == "doc_id" and wait
+        assert name == self.collection and field == "doc_id" and wait
         assert self.info is not None
         self.info.payload_schema[field] = SimpleNamespace(data_type=field_schema)
         return SimpleNamespace(status=getattr(models, "UpdateStatus").COMPLETED)
 
     def scoped(self, name, scope):
-        assert name == UPLOADS_COLLECTION
+        assert name == self.collection
         field, = scope.must
         assert field.key == "doc_id"
         return [point for point in self.points.values() if point.payload["doc_id"] == field.match.value]
@@ -84,12 +85,12 @@ class FakeQdrant:
         return self.scoped(name, scroll_filter), None
 
     def retrieve(self, name, *, ids, with_payload, with_vectors, consistency):
-        assert name == UPLOADS_COLLECTION and with_payload and not with_vectors
+        assert name == self.collection and with_payload and not with_vectors
         assert consistency == models.ReadConsistencyType.ALL
         return [self.points[str(point_id)] for point_id in ids if str(point_id) in self.points]
 
     def upsert(self, name, *, points, wait, update_mode):
-        assert name == UPLOADS_COLLECTION and wait and update_mode == models.UpdateMode.INSERT_ONLY
+        assert name == self.collection and wait and update_mode == models.UpdateMode.INSERT_ONLY
         self.writes.append([str(point.id) for point in points])
         if self.fail_write == len(self.writes):
             raise IndexingError("Synthetic write interruption")

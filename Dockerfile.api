@@ -8,6 +8,9 @@ RUN uv sync --locked --no-dev --no-install-project && uv cache clean
 COPY rag/ rag/
 COPY evals/__init__.py evals/validate.py evals/metrics.py evals/corpus.json evals/
 COPY deploy/runtime.py deploy/index_job.py deploy/
+COPY cookr_widget/app.py cookr_widget/
+COPY cookr_widget/static/ cookr_widget/static/
+COPY cookr_studio/static/chat-renderer.js cookr_studio/static/chat-stream.js cookr_studio/static/
 RUN mkdir -p data/raw data/processed/cookr && useradd --uid 10001 --create-home cookr && chown 10001 data/processed/cookr
 USER 10001:10001
 EXPOSE 8000

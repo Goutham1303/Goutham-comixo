@@ -29,7 +29,7 @@ from rag.indexing.providers import (
     provider_call,
     qdrant_client,
 )
-from rag.indexing.uploads import UploadIndex
+from rag.indexing.uploads import SITE_COLLECTION, UploadIndex
 from rag.retrieval.search import (
     ReadOnlyQdrant,
     Retriever,
@@ -110,11 +110,12 @@ class TimedObservations:
 
 class ChatService:
     def __init__(self, threads, model, retriever_factory, *, deadline: float = 30, recursion_limit=16,
-                 collection=None, tracer=None, embedding_model=None, uploads=None, trace_content=False, enforce_scope=False, timed_traces=False):
+                 collection=None, tracer=None, embedding_model=None, uploads=None, site_index=None, trace_content=False, enforce_scope=False, timed_traces=False):
         self.threads, self.model, self.retriever_factory = threads, model, retriever_factory
         self.deadline, self.recursion_limit = deadline, recursion_limit
         self.collection, self.tracer, self.embedding_model = collection, tracer, embedding_model
         self.uploads = uploads
+        self.site_index = site_index
         self.trace_content = trace_content
         self.enforce_scope = enforce_scope
         self.timed_traces = timed_traces
@@ -221,7 +222,8 @@ class ChatService:
             return
 
     def run(self, owner, request, request_id, *, deadline=None, prior_turns=None, telemetry=None, local_diagnostic=None,
-            combined_answer=False, skip_partial_rewrite=False, retriever_factory=None, company_name=None, on_stage=None):
+            combined_answer=False, skip_partial_rewrite=False, retriever_factory=None,
+            company_name=None, on_stage=None, record_scope_excerpts=True):
         deadline = deadline if deadline is not None else monotonic() + self.deadline
         if deadline <= monotonic():
             raise deadline_error()
@@ -263,7 +265,8 @@ class ChatService:
                 mark("graph")
                 thread.commit(
                     request.question, history, result, turn.guard,
-                    scope_reasons=turn.scope_reasons, flagged_parts=turn.flagged_parts,
+                    scope_reasons=turn.scope_reasons,
+                    flagged_parts=turn.flagged_parts if record_scope_excerpts else (),
                 )
                 mark("checkpoint_write")
                 # For Postgres, failure here rolls the receipt and checkpoint back together.
@@ -303,19 +306,19 @@ class ChatService:
 
 
 @contextmanager
-def live_service(*, persistent=True, threads=None):
+def live_service(*, persistent=True, threads=None, pinned=True):
     suppress_provider_logs()
     values = settings_values()
     chat = chat_settings(values, persistent=persistent)
     search = load_search_settings(ENV_PATH, live=True, require_voyage=False)
     index = replace(search.index, timeout=chat.provider_timeout, retries=chat.retries)
     search = replace(search, index=index)
-    plan = load_index_input(INPUT_ROOT, MANIFEST_PATH, search.index.contract)
+    plan = load_index_input(INPUT_ROOT, MANIFEST_PATH, search.index.contract) if pinned else None
     with ExitStack() as stack:
         try:
             qdrant = provider_call("Qdrant client setup", lambda: qdrant_client(index), 0)
             stack.callback(qdrant.close)
-            collection = pin_development_index(ReadOnlyQdrant(qdrant), plan, index.retries)
+            collection = pin_development_index(ReadOnlyQdrant(qdrant), plan, index.retries) if pinned else SITE_COLLECTION
             gemini = provider_call("Gemini client setup", lambda: gemini_client(index), 0)
             stack.callback(gemini.close)
         except ProviderError as exc:
@@ -342,13 +345,14 @@ def live_service(*, persistent=True, threads=None):
         yield ChatService(
             threads,
             model,
-            lambda: Retriever(ReadOnlyQdrant(qdrant), gemini, None, plan, collection, search),
+            (lambda: Retriever(ReadOnlyQdrant(qdrant), gemini, None, plan, collection, search)) if pinned else None,
             deadline=chat.deadline,
             recursion_limit=chat.recursion_limit,
             collection=collection,
             tracer=tracer,
             embedding_model=index.contract.embedding_model,
-            uploads=UploadIndex(qdrant, gemini, search),
+            uploads=UploadIndex(qdrant, gemini, search) if pinned else None,
+            site_index=None if pinned else UploadIndex(qdrant, gemini, search, collection=SITE_COLLECTION),
             enforce_scope=True,
             timed_traces=True,
             trace_content=(values.get("TRACE_CONTENT") or "").strip().lower() == "true",

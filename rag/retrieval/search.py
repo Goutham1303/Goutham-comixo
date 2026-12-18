@@ -121,6 +121,7 @@ class RankedChunk:
     stage: str
     fusion_rank: int | None = None
     fusion_score: float | None = None
+    source_url: str | None = None
 
     def reference(self):
         return {
@@ -184,7 +185,7 @@ class Retriever:
         return RankedChunk(
             chunk["chunk_id"], chunk["doc_id"], chunk["source_filename"], chunk["pdf_sha256"],
             chunk["page"], tuple(chunk["heading_path"]), chunk["source_text"], chunk["chunk_text"],
-            ref["rank"], ref["score"], ref["stage"], ref.get("fusion_rank"), ref.get("fusion_score"),
+            ref["rank"], ref["score"], ref["stage"], ref.get("fusion_rank"), ref.get("fusion_score"), chunk.get("source_url"),
         )
 
     def _search(self, stage, limit, **kwargs):

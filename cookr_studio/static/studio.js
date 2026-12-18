@@ -8,7 +8,11 @@ let thread = null;
 let sourceUrl = null;
 let busy = false;
 let retry = null;
-let answerSequence = 0;
+const {addMessage, addAnswer, sourceCitation} = createChatRenderer({
+  transcript,
+  assistantLabel: () => documentInfo?.assistant_label ?? (cloudStudio ? "Assistant" : "Cookr"),
+  pdfUrl: () => sourceUrl,
+});
 
 function notice(message) {
   byId("notice").textContent = message;
@@ -60,27 +64,7 @@ async function request(url, options) {
 async function streamAnswer(url, options, onProgress) {
   const response = await studioFetch(url, options);
   if (!response.ok) throw requestError(await response.json());
-  if (!response.body) throw Error("The chat connection closed. Please retry.");
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let pending = "";
-  try {
-    while (true) {
-      const {done, value} = await reader.read();
-      if (done) throw Error("The chat connection closed. Please retry.");
-      const lines = (pending + value).split("\n");
-      pending = lines.pop();
-      for (const line of lines) {
-        if (!line) continue;
-        const event = JSON.parse(line);
-        if (event.type === "progress") onProgress(event.message);
-        if (event.type === "answer") return event.data;
-        if (event.type === "error") throw requestError(event.data);
-      }
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
+  return readChatStream(response, onProgress, requestError);
 }
 
 function showDocument(data) {
@@ -144,170 +128,6 @@ async function loadFile(file) {
     refresh();
     if (documentInfo) question.focus();
   }
-}
-
-function sourceCitation(citation, pdfUrl) {
-  const pdf = citation.page != null;
-  const linkedPdf = pdf && Boolean(pdfUrl);
-  const element = document.createElement(linkedPdf ? "a" : "span");
-  const heading = (citation.heading_path ?? []).map((name) => name.trim()).filter(Boolean).join(" › ");
-  const label = pdf ? "PDF page " + citation.page : citation.source_filename;
-  element.textContent = heading ? label + " · " + heading : label;
-  if (linkedPdf) {
-    element.href = pdfUrl + "#page=" + citation.page;
-    element.target = "_blank";
-    element.rel = "noopener noreferrer";
-    element.title = citation.source_filename;
-  }
-  return element;
-}
-
-function messageArticle(role) {
-  const row = document.createElement("article");
-  row.className = "message " + role;
-  if (role === "assistant") {
-    const label = document.createElement("div");
-    label.className = "message-label";
-    label.textContent = documentInfo?.assistant_label ?? (cloudStudio ? "Assistant" : "Cookr");
-    row.append(label);
-  }
-  return row;
-}
-
-function appendMessage(row) {
-  transcript.append(row);
-  transcript.scrollTop = transcript.scrollHeight;
-  return row;
-}
-
-function addMessage(role, text, citations = []) {
-  const row = messageArticle(role);
-  row.append(document.createTextNode(text));
-  if (citations.length) {
-    const sources = document.createElement("div");
-    sources.className = "sources";
-    for (const citation of citations) {
-      sources.append(sourceCitation(citation, sourceUrl));
-    }
-    row.append(sources);
-  }
-  return appendMessage(row);
-}
-
-function usablePresentation(answer) {
-  const p = answer.presentation;
-  if (!p || !Array.isArray(answer.citations) || typeof p.message !== "string" || !Array.isArray(p.claims) ||
-      !Array.isArray(p.limitations) || !Array.isArray(p.notices)) return false;
-  if (p.message && p.claims.length) return false;
-  const strings = [...p.limitations, ...p.notices];
-  if (!strings.every((text) => typeof text === "string" && text.trim())) return false;
-  if (!p.claims.every((claim) => claim && typeof claim.text === "string" && claim.text.trim() &&
-      Array.isArray(claim.citation_indices) && claim.citation_indices.length > 0 &&
-      claim.citation_indices.every((index) => Number.isInteger(index) && answer.citations[index]))) return false;
-  const body = p.message || p.claims.map((claim) => claim.text).join("\n");
-  return [body, p.limitations.join("\n"), ...p.notices].filter(Boolean).join("\n\n") === answer.text;
-}
-
-function appendCallout(body, heading, lines, kind) {
-  if (!lines.length) return;
-  const panel = document.createElement("div");
-  panel.className = "answer-callout " + kind;
-  const label = document.createElement("strong");
-  label.textContent = heading;
-  panel.append(label);
-  if (lines.length > 1) {
-    const list = document.createElement("ul");
-    for (const text of lines) {
-      const item = document.createElement("li");
-      item.textContent = text;
-      list.append(item);
-    }
-    panel.append(list);
-  } else {
-    const paragraph = document.createElement("p");
-    paragraph.textContent = lines[0];
-    panel.append(paragraph);
-  }
-  body.append(panel);
-}
-
-function addAnswer(answer) {
-  if (!usablePresentation(answer)) {
-    return addMessage("assistant", answer.text, Array.isArray(answer.citations) ? answer.citations : []);
-  }
-  const {claims, message, limitations, notices} = answer.presentation;
-  const row = messageArticle("assistant");
-  row.classList.add("answer");
-  const heading = row.querySelector(".message-label");
-  if (answer.outcome === "partial_answer") {
-    const status = document.createElement("span");
-    status.className = "answer-status";
-    status.textContent = "Partial answer";
-    heading.append(status);
-  }
-  const body = document.createElement("div");
-  body.className = "answer-body";
-  row.append(body);
-  const sourcePrefix = "answer-source-" + (++answerSequence) + "-";
-
-  if (message) {
-    const paragraph = document.createElement("p");
-    paragraph.textContent = message;
-    body.append(paragraph);
-  }
-
-  const list = claims.length > 1 ? document.createElement("ul") : null;
-  if (list) {
-    list.className = "answer-points";
-    body.append(list);
-  }
-  for (const claim of claims) {
-    const element = document.createElement(list ? "li" : "p");
-    element.append(document.createTextNode(claim.text));
-    for (const index of claim.citation_indices) {
-      const citation = answer.citations[index];
-      const marker = document.createElement("a");
-      const label = citation.page != null ? "PDF page " + citation.page : citation.source_filename;
-      marker.className = "citation-marker";
-      marker.textContent = index + 1;
-      marker.setAttribute("aria-label", "Source " + (index + 1) + ", " + label);
-      marker.title = label;
-      if (citation.page != null && sourceUrl) {
-        marker.href = sourceUrl + "#page=" + citation.page;
-        marker.target = "_blank";
-        marker.rel = "noopener noreferrer";
-      } else {
-        marker.href = "#" + sourcePrefix + index;
-      }
-      element.append(marker);
-    }
-    (list ?? body).append(element);
-  }
-  appendCallout(body, "What the source doesn’t specify", limitations, "limitation");
-  appendCallout(body, "Scope note", notices, "scope");
-
-  if (answer.citations.length) {
-    const sources = document.createElement("div");
-    sources.className = "answer-sources";
-    const label = document.createElement("strong");
-    label.textContent = answer.citations.length === 1 ? "Source" : "Sources";
-    const links = document.createElement("ol");
-    links.className = "source-list";
-    answer.citations.forEach((citation, index) => {
-      const item = document.createElement("li");
-      item.id = sourcePrefix + index;
-      const entry = sourceCitation(citation, sourceUrl);
-      const number = document.createElement("span");
-      number.className = "source-number";
-      number.textContent = index + 1;
-      entry.prepend(number);
-      item.append(entry);
-      links.append(item);
-    });
-    sources.append(label, links);
-    row.append(sources);
-  }
-  return appendMessage(row);
 }
 
 function addExcerptAction(message, documentId, pdfUrl, text) {
