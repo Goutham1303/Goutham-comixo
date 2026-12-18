@@ -31,6 +31,7 @@ class Citation(StrictModel):
     page: int | None = Field(ge=1)
     heading_path: tuple[str, ...]
     chunk_id: str
+    source_url: str | None = None
 
 
 class PresentedClaim(StrictModel):

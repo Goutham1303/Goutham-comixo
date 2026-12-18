@@ -4,32 +4,32 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#143c32">
-  <title>Ask Cookr</title>
-  <link rel="stylesheet" href="/widget/assets/widget.css">
-  <script defer src="/widget/assets/chat-renderer.js"></script>
+  <title>Ask a question</title>
+  <link rel="stylesheet" href="/widget/assets/widget.css?v=2">
+  <script defer src="/widget/assets/chat-renderer.js?v=2"></script>
   <script defer src="/widget/assets/chat-stream.js"></script>
-  <script defer src="/widget/assets/widget.js?v=2"></script>
+  <script defer src="/widget/assets/widget.js?v=3"></script>
 </head>
 <body>
   <main class="chat">
     <header class="chat-header">
       <div class="signature" aria-hidden="true">✳</div>
       <div class="chat-title">
-        <h1>Ask Cookr</h1>
-        <p>Answers from the Cookr guide</p>
+        <h1 id="widget-title">Ask a question</h1>
+        <p id="widget-description">Answers from the selected guide</p>
       </div>
       <button type="button" id="new-chat" class="icon-button" aria-label="Start a new conversation" title="New conversation" disabled>↺</button>
-      <button type="button" id="close" class="icon-button" aria-label="Close Cookr chat" title="Close" hidden>×</button>
+      <button type="button" id="close" class="icon-button" aria-label="Close chat" title="Close" hidden>×</button>
     </header>
 
     <section class="transcript" id="transcript" role="log" aria-label="Conversation">
       <div class="welcome" id="welcome">
         <h2>How can we help?</h2>
-        <p>Ask about meal subscriptions, delivery, and Cookr policies.</p>
+        <p>Ask a question about the information in this guide.</p>
         <div class="suggestions" aria-label="Suggested questions">
-          <button type="button" data-question="How do Cookr meal subscriptions work?" disabled>Meal subscriptions <span aria-hidden="true">↗</span></button>
-          <button type="button" data-question="Which cities does Cookr list for delivery?" disabled>Delivery areas <span aria-hidden="true">↗</span></button>
-          <button type="button" data-question="When can I cancel a Cookr order?" disabled>Order cancellations <span aria-hidden="true">↗</span></button>
+          <button type="button" data-question="What does this guide cover?" disabled>What’s in the guide? <span aria-hidden="true">↗</span></button>
+          <button type="button" data-question="What services are described in the guide?" disabled>Services in the guide <span aria-hidden="true">↗</span></button>
+          <button type="button" data-question="What policies are described in the guide?" disabled>Policies in the guide <span aria-hidden="true">↗</span></button>
         </div>
       </div>
     </section>
@@ -41,7 +41,7 @@
       </div>
       <form id="composer">
         <label class="sr-only" for="question">Your message</label>
-        <textarea id="question" maxlength="2000" rows="1" placeholder="Ask about Cookr…" disabled></textarea>
+        <textarea id="question" maxlength="2000" rows="1" placeholder="Ask a question…" disabled></textarea>
         <button type="submit" id="send" aria-label="Send message" title="Send message" disabled>↑</button>
       </form>
       <p class="footer-note">Avoid sharing personal or payment details.</p>

@@ -11,8 +11,9 @@ let thread = null;
 let pending = null;
 let busy = false;
 let parentOrigin = null;
+let displayName = "Assistant";
 const {addMessage, addAnswer} = createChatRenderer({
-  transcript, assistantLabel: () => "Cookr", pdfUrl: () => pdf,
+  transcript, assistantLabel: () => displayName, pdfUrl: () => pdf,
 });
 
 function refresh() {
@@ -57,10 +58,15 @@ async function connect({focus = false, clear = false} = {}) {
     const result = await post("session", {}, {});
     if (clear) resetConversation();
     session = result.token;
+    displayName = result.display_name;
+    document.title = "Ask " + displayName;
+    byId("widget-title").textContent = document.title;
+    byId("widget-description").textContent = "Answers from the " + displayName + " guide";
+    question.placeholder = "Ask about " + displayName + "…";
     pdf = result.pdf_url;
     showError("");
   } catch (error) {
-    showError(error.status ? error.message : "Couldn’t connect to Cookr chat.", true);
+    showError(error.status ? error.message : "Couldn’t connect to chat.", true);
   } finally {
     busy = false;
     refresh();

@@ -11,6 +11,7 @@ from rag.agent.errors import ChatError
 from rag.agent.service import suppress_provider_logs
 from rag.agent.settings import direct_database, settings_values
 from rag.storage.chat import SCHEMA
+from rag.storage.sites import SCHEMA as SITE_SCHEMA
 from rag.storage.uploads import UPLOAD_SCHEMA
 
 
@@ -28,13 +29,14 @@ def main():
             PostgresSaver(conn).setup()
             conn.execute(SCHEMA)
             conn.execute(UPLOAD_SCHEMA)
+            conn.execute(SITE_SCHEMA)
     except ChatError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except Exception:  # noqa: BLE001 - connection diagnostics may contain secrets
         print("Development Neon checkpoint setup failed.", file=sys.stderr)
         return 1
-    print("Development Neon checkpoint, chat ownership, scope event and Studio upload tables are ready.")
+    print("Development Neon checkpoint, chat ownership, scope event, Studio upload and widget site tables are ready.")
     return 0
 
 

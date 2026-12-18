@@ -251,3 +251,9 @@ button:disabled { cursor: default; opacity: .55; }
 @media (prefers-reduced-motion: reduce) {
   .chat-progress::before { animation: none; }
 }
+
+.source-entry { padding: 7px 9px; border: 1px solid #d7e2d5; border-radius: 7px; background: #f1f6ee; font-size: 12px; }
+.source-entry > span { display: block; }
+.source-entry .source-number { margin-inline-end: 5px; }
+.source-actions { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 4px; }
+.source-actions a { display: inline-flex; align-items: center; min-height: 29px; color: #23533f; font-weight: 650; }

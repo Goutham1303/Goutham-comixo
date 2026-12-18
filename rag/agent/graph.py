@@ -38,6 +38,7 @@ from rag.agent.contracts import (
 from rag.agent.errors import ChatError, deadline_error, invalid_model
 from rag.indexing.providers import PROVIDER_GUARD
 from rag.retrieval.search import RankedChunk
+from rag.storage.sites import source_url
 
 ABSTAIN = "The Cookr reference does not provide enough verified information to answer this request."
 OUTSIDE_SCOPE = "This assistant can help with questions about the selected company and its services."
@@ -681,6 +682,7 @@ def finish(state, turn):
                 citations.append(Citation(
                     doc_id=hit.doc_id, source_filename=hit.source_filename, pdf_sha256=hit.pdf_sha256,
                     page=hit.page, heading_path=hit.heading_path, chunk_id=hit.chunk_id,
+                    source_url=hit.source_url if source_url(hit.source_url) else None,
                 ))
             presentation.claims.append(PresentedClaim(
                 text=claim.text.strip(),

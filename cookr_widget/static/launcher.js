@@ -2,6 +2,7 @@
   const script = document.currentScript;
   const site = script?.dataset.site;
   if (!site) return;
+  const title = script.dataset.label || (site === "cookr" ? "Ask Cookr" : "Ask a question");
   const origin = new URL(script.src).origin;
 
   function mount() {
@@ -26,7 +27,7 @@
     mark.className = "cookr-chat-mark";
     mark.setAttribute("aria-hidden", "true");
     const label = document.createElement("span");
-    label.textContent = "Ask Cookr";
+    label.textContent = title;
     launcher.append(mark, label);
     root.append(panel, launcher);
     document.body.append(root);
@@ -44,14 +45,14 @@
     function setOpen(open) {
       panel.hidden = !open;
       launcher.setAttribute("aria-expanded", String(open));
-      launcher.setAttribute("aria-label", open ? "Close Cookr chat" : "Open Cookr chat");
+      launcher.setAttribute("aria-label", open ? "Close " + title : "Open " + title);
       if (!open) {
         if (frame) launcher.focus();
         return;
       }
       if (!frame) {
         frame = document.createElement("iframe");
-        frame.title = "Ask Cookr chat";
+        frame.title = title;
         frame.setAttribute("sandbox", "allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox");
         frame.referrerPolicy = "no-referrer";
         const url = new URL("/widget", origin);

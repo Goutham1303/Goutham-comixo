@@ -22,6 +22,7 @@ from rag.retrieval.search import ReadOnlyQdrant, Retriever, document_filter
 
 UPLOADS_COLLECTION = "cookr_studio_uploads_v1"
 OWNERSHIP = "cookr_studio_uploads"
+SITE_COLLECTION = "cookr_widget_corpora_v1"
 
 
 @dataclass(frozen=True)
@@ -33,11 +34,15 @@ class UploadPlan:
 
     @cached_property
     def index_fingerprint(self):
+        if self.collection == SITE_COLLECTION:
+            return fingerprint([asdict(self.contract), self.chunks])
         return fingerprint([asdict(self.contract), [row["chunk_id"] for row in self.chunks]])
 
 
 class UploadIndex:
-    def __init__(self, qdrant, gemini, settings):
+    def __init__(self, qdrant, gemini, settings, *, collection=UPLOADS_COLLECTION):
+        self.collection = collection
+        self.ownership = "cookr_widget_corpora" if collection == SITE_COLLECTION else OWNERSHIP
         self.qdrant = qdrant
         self.gemini = gemini
         self.settings = settings
@@ -50,29 +55,29 @@ class UploadIndex:
         marker = fingerprint(asdict(contract))
         with self.setup_lock:
             exists = provider_call("Qdrant check Studio uploads collection", lambda: self.qdrant.collection_exists(
-                UPLOADS_COLLECTION,
+                self.collection,
             ), self.retries)
             if not exists:
                 provider_call("Qdrant create Studio uploads collection", lambda: self.qdrant.create_collection(
-                    UPLOADS_COLLECTION,
+                    self.collection,
                     vectors_config={contract.dense_vector: models.VectorParams(
                         size=contract.dimensions, distance=models.Distance.COSINE,
                     )},
                     sparse_vectors_config={contract.sparse_vector: models.SparseVectorParams(
                         modifier=models.Modifier.IDF,
                     )},
-                    metadata={OWNERSHIP: marker},
+                    metadata={self.ownership: marker},
                 ), self.retries)
             info = provider_call("Qdrant verify Studio uploads collection", lambda: self.qdrant.get_collection(
-                UPLOADS_COLLECTION,
+                self.collection,
             ), self.retries)
             check_vector_schema(info.config, contract)
-            if (info.config.metadata or {}).get(OWNERSHIP) != marker:
+            if (info.config.metadata or {}).get(self.ownership) != marker:
                 raise IndexingError("Studio uploads collection has unexpected ownership metadata")
             payload_index = info.payload_schema.get("doc_id")
             if payload_index is None:
                 result = provider_call("Qdrant index Studio document IDs", lambda: self.qdrant.create_payload_index(
-                    UPLOADS_COLLECTION, "doc_id", field_schema=models.PayloadSchemaType.KEYWORD, wait=True,
+                    self.collection, "doc_id", field_schema=models.PayloadSchemaType.KEYWORD, wait=True,
                 ), self.retries)
                 if result.status != models.UpdateStatus.COMPLETED:
                     raise IndexingError("Qdrant did not confirm the Studio document ID index")
@@ -80,7 +85,7 @@ class UploadIndex:
                 raise IndexingError("Studio document ID must use a keyword payload index")
 
     def index(self, doc_id, rows):
-        plan = UploadPlan(doc_id, rows, self.contract)
+        plan = UploadPlan(doc_id, rows, self.contract, self.collection)
         if not rows or any(row["doc_id"] != doc_id for row in rows):
             raise IndexingError("Studio upload chunks do not belong to the selected document")
         self.ensure_collection()
@@ -100,21 +105,21 @@ class UploadIndex:
             return None
         points = {point_id(key): key for key in chunk_ids}
         if not provider_call("Qdrant check Studio uploads collection", lambda: self.qdrant.collection_exists(
-            UPLOADS_COLLECTION,
+            self.collection,
         ), self.retries):
             return None
 
         info = provider_call("Qdrant verify Studio uploads collection", lambda: self.qdrant.get_collection(
-            UPLOADS_COLLECTION,
+            self.collection,
         ), self.retries)
         check_vector_schema(info.config, self.contract)
-        if (info.config.metadata or {}).get(OWNERSHIP) != fingerprint(asdict(self.contract)):
+        if (info.config.metadata or {}).get(self.ownership) != fingerprint(asdict(self.contract)):
             return None
 
         chunks = {}
         for batch in batched(points, 64):
             hits = provider_call("Qdrant read registered upload chunks", lambda batch=batch: self.qdrant.retrieve(
-                UPLOADS_COLLECTION, ids=list(batch), with_payload=True, with_vectors=False,
+                self.collection, ids=list(batch), with_payload=True, with_vectors=False,
                 consistency=models.ReadConsistencyType.ALL,
             ), self.retries)
             for hit in hits:
@@ -128,12 +133,14 @@ class UploadIndex:
                 ):
                     return None
                 chunks[key] = {field: payload[field] for field in PAYLOAD_FIELDS}
+                if self.collection == SITE_COLLECTION:
+                    chunks[key]["source_url"] = payload.get("source_url")
         if len(chunks) != len(points):
             return None
-        plan = UploadPlan(doc_id, tuple(chunks[key] for key in chunk_ids), self.contract)
+        plan = UploadPlan(doc_id, tuple(chunks[key] for key in chunk_ids), self.contract, self.collection)
         return plan.chunks if plan.index_fingerprint == index_fingerprint else None
 
     def retriever(self, doc_id, rows):
-        plan = UploadPlan(doc_id, rows, self.contract)
+        plan = UploadPlan(doc_id, rows, self.contract, self.collection)
         return Retriever(ReadOnlyQdrant(self.qdrant), self.gemini, None, plan, plan.collection,
                          self.settings, doc_id=doc_id)

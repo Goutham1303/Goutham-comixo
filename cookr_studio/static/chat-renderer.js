@@ -17,6 +17,41 @@ function createChatRenderer({transcript, assistantLabel, pdfUrl}) {
     return element;
   }
 
+  function websiteLink(citation) {
+    try {
+      const url = new URL(citation.source_url);
+      if (url.protocol !== "https:" || url.username || url.password) return null;
+      const link = document.createElement("a");
+      link.href = url.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      const host = url.hostname;
+      link.textContent = host === "cookr.in" || host === "www.cookr.in" ? "View on Cookr" : "View on website";
+      link.title = host;
+      return link;
+    } catch {
+      return null;
+    }
+  }
+
+  function sourceEntry(citation, pdf) {
+    const link = websiteLink(citation);
+    if (!link) return sourceCitation(citation, pdf);
+    const card = document.createElement("div");
+    card.className = "source-entry";
+    const label = sourceCitation(citation, null);
+    const actions = document.createElement("div");
+    actions.className = "source-actions";
+    if (citation.page != null && pdf) {
+      const doc = sourceCitation(citation, pdf);
+      doc.textContent = "View PDF";
+      actions.append(doc);
+    }
+    actions.append(link);
+    card.append(label, actions);
+    return card;
+  }
+
   function messageArticle(role) {
     const row = document.createElement("article");
     row.className = "message " + role;
@@ -43,7 +78,7 @@ function createChatRenderer({transcript, assistantLabel, pdfUrl}) {
       const sources = document.createElement("div");
       sources.className = "sources";
       for (const citation of citations) {
-        sources.append(sourceCitation(citation, pdfUrl()));
+        sources.append(sourceEntry(citation, pdfUrl()));
       }
       row.append(sources);
     }
@@ -129,7 +164,7 @@ function createChatRenderer({transcript, assistantLabel, pdfUrl}) {
         marker.setAttribute("aria-label", "Source " + (index + 1) + ", " + label);
         marker.title = label;
         const source = pdfUrl();
-        if (citation.page != null && source) {
+        if (citation.page != null && source && !websiteLink(citation)) {
           marker.href = source + "#page=" + citation.page;
           marker.target = "_blank";
           marker.rel = "noopener noreferrer";
@@ -153,12 +188,13 @@ function createChatRenderer({transcript, assistantLabel, pdfUrl}) {
       answer.citations.forEach((citation, index) => {
         const item = document.createElement("li");
         item.id = sourcePrefix + index;
-        const entry = sourceCitation(citation, pdfUrl());
+        const entry = sourceEntry(citation, pdfUrl());
         const number = document.createElement("span");
         number.className = "source-number";
         number.textContent = index + 1;
         number.setAttribute("aria-hidden", "true");
-        entry.prepend(number);
+        const label = entry.classList.contains("source-entry") ? entry.firstElementChild : entry;
+        label.prepend(number);
         item.append(entry);
         links.append(item);
       });

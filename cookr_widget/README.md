@@ -1,12 +1,67 @@
-# Embed the Cookr chat widget
+# Embed a published chat widget
 
-The widget is a separate chat-only app. It searches the same verified, pinned Cookr corpus as the API. It accepts only `?site=cookr`, and visitors cannot upload a file or select a collection. Publishing a new corpus still uses the existing ingestion and indexing workflow. Restart the widget after a release to pick up the published index.
+The widget serves public guides. A site key such as `cookr` resolves to an active version in Neon's `cookr_widget_sites` table. Versioned chunks and their source URLs live in the separate `cookr_widget_corpora_v1` collection in Qdrant. Each turn filters the dense and sparse searches by the published document ID. Studio keeps its internal upload and pinned-PDF workflows.
 
-## Local demo on Windows
+## Publish Cookr in development
 
-Use the existing OpenRouter chat, Gemini embeddings, Qdrant, processed Cookr artifacts, and direct Neon connection settings. If the development database has not been set up for the current repo version, run the existing `python -m rag.storage setup` command first.
+Use a writable development Qdrant credential, your Gemini embedding key, and a development Neon direct URL authorized for setup and publication. Run from the repo root in Windows PowerShell:
 
-Run this from the repo root in PowerShell. The local signing key lasts for the lifetime of this shell. A restart with a new key expires any previous widget sessions.
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py -m rag.storage setup
+$publish = @(
+  '-m', 'rag.indexing.publish_site',
+  '--site', 'cookr', '--name', 'Cookr',
+  '--pdf', '.\data\raw\Cookr_Detailed_Website_Knowledge_Base.pdf',
+  '--source-host', 'cookr.in',
+  '--frame-origin', 'http://127.0.0.1:5500'
+)
+& $py @publish
+# Review the local artifact and linked chunk count. Then publish to the dev services.
+& $py @publish --publish
+```
+
+The first invocation is a dry run. The command only activates the Neon row after Qdrant confirms and verifies the full version. For a replacement, supply `--replace-revision` with the **active registry revision** returned by the previous publication. Concurrent changes to the active row cause the replacement to fail safely. The same release can be published again without inserting duplicate chunks. A failed publish can leave an inactive Qdrant version. Keep retired versions for rollback until your team has a retention process.
+
+Only publish approved public content. The PDF itself stays local unless your team hosts an approved version and supplies its URL with `--pdf-url`. When using a hosted PDF, use an immutable URL for these exact bytes.
+
+### Publish another site
+
+Run the same command with its own `--site`, `--name`, `--pdf`, `--source-host`, and `--frame-origin`. Repeat `--source-host` or `--frame-origin` to approve more than one value. Use exact lowercase source hostnames. The command accepts Cookr-style `S20 https://…` lines within sections. For other PDFs or ambiguous sections, pass `--source-map` with explicit mappings:
+
+```json
+[
+  {
+    "page": 8,
+    "heading_path": ["Subscription requests and add-ons", "Duration and quantity"],
+    "source_url": "https://cookr.in/food-subscription-guest.html"
+  }
+]
+```
+
+Use the exact full heading path from the dry-run artifact. An explicit mapping may include a verified HTML fragment. Sections with no reliable approved source retain PDF page and section information. The answer inherits URLs from the supporting indexed chunks, and the shared renderer shows **View PDF** when a PDF is available and **View on website** when the citation has a URL.
+
+
+### Publish an existing Markdown guide
+
+Pass the local Markdown file directly. A Studio upload remains in its own collection, so publishing this file creates the widget version and site registration. This first command is a dry run:
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+$firstClub = @(
+  '-m', 'rag.indexing.publish_site',
+  '--site', 'firstclub', '--name', 'First Club',
+  '--source', 'C:\path\to\FirstClub_Website_Knowledge_Base.md',
+  '--frame-origin', 'http://127.0.0.1:5500'
+)
+& $py @firstClub
+# Once the dry run succeeds, publish using the same options:
+& $py @firstClub --publish
+```
+
+Use UTF-8 Markdown. Citations use the filename and heading path, with no PDF page number. The publisher recognises section-local source lines such as `Source: https://example.com/page` or `**Source:** [Plans](https://example.com/plans)`. Add the exact approved hostname with `--source-host` to include links. If your sources are documented another way, pass `--source-map` with `"page": null` and the full Markdown heading path. The publisher skips ambiguous links unless you supply an explicit mapping. `--pdf-url` applies only to PDFs. Keep using `--pdf` or use `--source` for the existing PDF workflow.
+
+## Run the widget and local host
 
 ```powershell
 $env:COOKR_WIDGET_ORIGIN = 'http://127.0.0.1:8766'
@@ -15,35 +70,21 @@ $env:COOKR_WIDGET_SESSION_SECRET = .\.venv\Scripts\python.exe -c "import secrets
 .\.venv\Scripts\python.exe -m uvicorn cookr_widget.app:app --host 127.0.0.1 --port 8766
 ```
 
-In a second PowerShell terminal at the repo root, serve the demo host:
+Open a second terminal:
 
 ```powershell
 .\.venv\Scripts\python.exe -m http.server 5500 --bind 127.0.0.1 --directory cookr_widget/demo
 ```
 
-Open [the demo host](http://127.0.0.1:5500) and click **Ask Cookr** at the bottom right. The two ports exercise a cross-origin iframe. Use the exact addresses above. To open the chat directly, visit [the widget page](http://127.0.0.1:8766/widget?site=cookr).
+Open [the demo host](http://127.0.0.1:5500). The two origins exercise the iframe behavior. A site is frameable only from the intersection of its registry frame origins and the widget process allowlist. The launcher loads the iframe on first click, keeps it on close, and streams progress before the verified answer. Opening a registered site doesn’t require the legacy local pinned artifacts.
 
-## Attach it to your website
-
-Add this tag to the host page with your deployed widget origin:
+## Hosted embed
 
 ```html
-<script defer src="https://chat.example.com/widget/assets/launcher.js" data-site="cookr"></script>
+<script defer src="https://chat.example.com/widget/assets/launcher.js"
+        data-site="cookr" data-label="Ask Cookr"></script>
 ```
 
-The launcher loads its stylesheet and opens `/widget?site=cookr` in the iframe on first click. It keeps the conversation when the panel closes and reopens. Reloading the host page starts a new chat. The widget streams stage updates, then displays the complete verified answer. Disable response buffering for `/widget/chat` on your proxy so progress reaches the iframe as it happens. If the host has a Content Security Policy, permit the widget origin in its `script-src`, `style-src`, and `frame-src` directives.
+Use the API image with a separate service command of `uvicorn cookr_widget.app:app --host 0.0.0.0 --port 8000 --workers 1`. Provide the existing cloud service settings, the exact HTTPS widget origin, a persistent signing secret from a secret store, and a global frame allowlist. Give the runtime a read-only Qdrant key and allow it to read the registry. The publisher needs separate write credentials. The runtime also needs the existing Neon chat privileges. If the host sets a Content Security Policy, allow the widget origin in its script, style, and frame directives. Disable proxy buffering for `/widget/chat`.
 
-## Hosted staging
-
-The API image includes the widget. Run a separate service from that image, with its command set to `uvicorn cookr_widget.app:app --host 0.0.0.0 --port 8000 --workers 1`. Publish it behind HTTPS, mount the same verified ingestion artifacts, and supply the existing development staging service credentials. The backend still uses the repository's development index and storage configuration. Use isolated, approved services and agree on chat-history retention before opening it to public traffic.
-
-| Setting | Required value |
-| --- | --- |
-| `COOKR_WIDGET_ORIGIN` | The widget's exact scheme, hostname, and port if nondefault. Use HTTPS outside loopback. |
-| `COOKR_WIDGET_FRAME_ANCESTORS` | Space-delimited list of exact site origins allowed to embed the widget. Include every ancestor origin for nested frames. |
-| `COOKR_WIDGET_SESSION_SECRET` | A random 32-byte key as 64 hex characters. Inject it from a secret store. |
-| `COOKR_WIDGET_PDF_URL` | Optional URL of an approved copy of the same pinned PDF, preferably a versioned HTTPS URL. Without it, citation markers jump to the answer's source list, which shows page and section. |
-
-The iframe opens an eight-hour session with its own signed token and conversation owner. It keeps that token in memory and sends it only to its own chat API. Widget scope events record reasons without excerpts, and widget traces exclude chat content. The existing Neon conversation history still stores user questions for follow-ups.
-
-Built-in rate and concurrency limits are per process. Run one worker for the demo. Apply shared rate limits at the gateway before scaling to multiple workers or replicas and trust forwarded client IPs only from your proxy. Limit request size and enforce appropriate timeouts at the gateway. The iframe origin allowlist controls which pages can frame the UI. Anonymous traffic can still reach a public API, so keep provider spend and request limits in place.
+Tokens bind to the site and corpus version. When the active version changes, an old token is rejected and the visitor reconnects to start a new chat. This keeps context from one guide version out of another. URLs and release pointers are operator-approved configuration. The iframe allowlist controls embedding and does not provide access control for private guides. Built-in traffic limits are per process. Put shared gateway limits in place before adding replicas or enabling public traffic, and agree on chat history retention before launch.

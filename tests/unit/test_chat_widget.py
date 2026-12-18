@@ -1,5 +1,7 @@
 import json
 from contextlib import contextmanager
+from dataclasses import replace
+from types import SimpleNamespace
 from threading import Event
 from uuid import uuid4
 
@@ -9,6 +11,7 @@ from fastapi.testclient import TestClient
 from cookr_widget.app import MAX_BODY, WidgetSettings, create_app
 from rag.agent.contracts import ChatResponse
 from rag.agent.errors import ChatError
+from rag.storage.sites import SiteRelease
 
 ORIGIN = "http://127.0.0.1:8766"
 HOST = "http://127.0.0.1:5500"
@@ -23,13 +26,30 @@ def widget():
         "COOKR_WIDGET_SESSION_SECRET": "a7" * 32,
     })
 
+    cookr = SiteRelease("cookr", "Cookr", uuid4(), "a" * 64, ("1" * 64,), (HOST, "https://www.cookr.in"))
+    first = SiteRelease("firstclub", "First Club", uuid4(), "b" * 64, ("2" * 64,), (HOST,))
+    releases = {"cookr": cookr, "firstclub": first}
+
     class Service:
+        deadline = 15
+        index_loads = []
+        retrievers = []
         trace_content = True
         threads = {}
         calls = []
         fail = False
 
-        def run(self, owner, body, request_id, *, record_scope_excerpts, on_stage=None):
+        def restore(self, doc_id, chunk_ids, version):
+            self.index_loads.append((doc_id, version))
+            return ((doc_id, chunk_ids),)
+
+        def retriever(self, doc_id, rows):
+            assert rows[0][0] == doc_id
+            return doc_id
+
+        def run(self, owner, body, request_id, *, record_scope_excerpts, on_stage=None,
+                company_name, deadline, retriever_factory):
+            self.retrievers.append((company_name, retriever_factory()))
             self.calls.append((owner, body, request_id, record_scope_excerpts))
             if on_stage:
                 for stage in ("resolve", "scope", "retrieve", "generate", "validate"):
@@ -45,17 +65,19 @@ def widget():
                                 outcome="answer", citations=[])
 
     service = Service()
+    service.site_index = service
+    service.releases = releases
 
     @contextmanager
     def factory():
         yield service
 
-    with TestClient(create_app(factory, settings=settings), base_url=ORIGIN) as client:
+    with TestClient(create_app(factory, settings=settings, registry_factory=lambda _: SimpleNamespace(get=releases.get)), base_url=ORIGIN) as client:
         yield client, service, settings
 
 
-def token(client):
-    result = client.post("/widget/session?site=cookr", headers=HEADERS)
+def token(client, site="cookr"):
+    result = client.post(f"/widget/session?site={site}", headers=HEADERS)
     assert result.status_code == 200
     assert "set-cookie" not in result.headers
     return result.json()["token"]
@@ -65,7 +87,7 @@ def auth(value):
     return {**HEADERS, "Authorization": f"Bearer {value}", "Idempotency-Key": str(uuid4())}
 
 
-def test_widget_is_fixed_to_cookr_and_only_allows_configured_frame_origins(widget):
+def test_widget_only_allows_registered_sites_and_configured_frame_origins(widget):
     client, _, _ = widget
     page = client.get("/widget?site=cookr")
     assert page.status_code == 200 and 'type="file"' not in page.text
@@ -110,7 +132,7 @@ def test_widget_rejects_expired_tokens_large_requests_and_private_errors(widget,
     assert reply.status_code == 503 and "PRIVATE" not in reply.text
     expiry = int(session.split(".")[1])
     monkeypatch.setattr("cookr_widget.app.time", lambda: expiry)
-    assert settings.owner(session) is None
+    assert settings.owner(session, service.releases["cookr"]) is None
     assert client.post("/widget/chat?site=cookr", headers=headers, json=data).status_code == 401
 
 
@@ -200,3 +222,24 @@ def test_widget_stream_failure_has_safe_terminal_event(widget):
     rejected = client.post("/widget/chat?site=cookr", headers={**headers, "Authorization": "Bearer invalid"},
                            json={"question": "What is Cookr?"})
     assert rejected.status_code == 401 and rejected.json()["code"] == "session_expired"
+
+
+def test_published_sites_are_isolated_and_stale_tokens_cannot_cross_versions(widget):
+    client, service, _ = widget
+    a = auth(token(client, "cookr"))
+    b = auth(token(client, "firstclub"))
+    data = {"question": "What do you offer?"}
+    assert client.post("/widget/chat?site=cookr", headers=a, json=data).status_code == 200
+    assert client.post("/widget/chat?site=firstclub", headers=a, json=data).status_code == 401
+    assert client.post("/widget/chat?site=firstclub", headers=b, json=data).status_code == 200
+    assert "https://www.cookr.in" not in client.get("/widget?site=firstclub").headers["content-security-policy"]
+    assert service.retrievers == [(site.display_name, str(site.doc_id)) for site in service.releases.values()]
+
+    old = service.releases["cookr"]
+    service.releases["cookr"] = replace(old, doc_id=uuid4(), index_fingerprint="c" * 64)
+    assert client.post("/widget/chat?site=cookr", headers=a, json=data).status_code == 401
+    fresh = auth(token(client, "cookr"))
+    for _ in range(2):
+        assert client.post("/widget/chat?site=cookr", headers=fresh, json=data).status_code == 200
+    assert service.retrievers[-1] == ("Cookr", str(service.releases["cookr"].doc_id))
+    assert len(service.index_loads) == 3
