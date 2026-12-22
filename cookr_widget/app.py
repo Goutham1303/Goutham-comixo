@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 from secrets import token_urlsafe
 from time import monotonic, time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -20,12 +20,14 @@ from psycopg import Error
 from psycopg_pool import PoolTimeout
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError, deadline_error
 from rag.agent.service import live_service
 from rag.api.chat_progress import CHAT_PROGRESS
+from rag.api.public_errors import http_error_response
 from deploy.runtime import service_factory_with_budget, verify_checkpoint_schema
 from rag.indexing.inputs import ENV_PATH, IndexingError, read_environment
 from rag.indexing.providers import PROVIDER_GUARD
@@ -107,9 +109,12 @@ class Window:
         return None
 
 
-def error(message, status, code, *, retry_after=None):
+def error(message, status, code, *, retry_after=None, request_id=None):
     headers = PRIVATE if retry_after is None else {**PRIVATE, "Retry-After": str(retry_after)}
-    return JSONResponse({"message": message, "code": code}, status_code=status, headers=headers)
+    request_id = str(request_id or uuid4())
+    LOG.info("widget error request=%s code=%s status=%s", request_id, code, status)
+    return JSONResponse({"error": code, "message": message, "request_id": request_id},
+                        status_code=status, headers=headers)
 
 
 def get_release(request):
@@ -183,6 +188,8 @@ def create_app(service_factory=widget_service, *, settings=None, registry_factor
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
+    app.add_exception_handler(StarletteHTTPException, http_error_response)
+
     @app.get("/health/live")
     def health():
         return {"status": "ok"}
@@ -253,7 +260,7 @@ def create_app(service_factory=widget_service, *, settings=None, registry_factor
         if not isinstance(body, ChatRequest):
             return body
         if state.running >= MAX_RUNNING:
-            return error("Chat is busy. Try again shortly.", 503, "busy", retry_after=2)
+            return error("Chat is busy. Try again shortly.", 503, "busy", retry_after=2, request_id=request_id)
         state.running += 1
         if request.headers.get("accept") != "application/x-ndjson":
             return await run_chat(state, release, owner, body, request_id)
@@ -269,7 +276,7 @@ def create_app(service_factory=widget_service, *, settings=None, registry_factor
             result = await run_chat(state, release, owner, body, request_id, on_stage=emit_stage)
             event = {"type": "answer" if result.status_code == 200 else "error", "data": json.loads(result.body)}
             if result.status_code != 200:
-                event["data"]["status"] = result.status_code
+                event["status"] = result.status_code
             queue.put_nowait(event)
 
         # Keep the accepted turn alive until its receipt is committed, even if the iframe disconnects.
@@ -324,15 +331,17 @@ async def run_chat(state, release, owner, body, request_id, *, on_stage=None):
         return JSONResponse(result.model_dump(mode="json"), headers=PRIVATE)
     except ChatError as exc:
         # Never return provider diagnostics, prompts, thread ownership details or credentials.
-        LOG.info("widget chat request=%s code=%s", request_id, exc.code)
+        LOG.info("widget chat request=%s status=%s", request_id, exc.status)
         if exc.code == "thread_not_found":
-            return error("This conversation is unavailable. Start a new chat.", 404, "thread_not_found")
+            return error("This conversation is unavailable. Start a new chat.", 404, "thread_not_found",
+                         request_id=request_id)
         if exc.status == 409:
-            return error("This conversation is busy. Try again shortly.", 409, "conflict")
-        return error("A verified answer is unavailable right now. Please retry.", 503, "chat_unavailable")
+            return error("This conversation is busy. Try again shortly.", 409, "conflict", request_id=request_id)
+        return error("A verified answer is unavailable right now. Please retry.", 503, "chat_unavailable",
+                     request_id=request_id)
     except Exception:  # noqa: BLE001 - exceptions may contain provider credentials
         LOG.error("widget chat failed request=%s", request_id)
-        return error("Chat is unavailable right now. Please retry.", 503, "chat_unavailable")
+        return error("Chat is unavailable right now. Please retry.", 503, "chat_unavailable", request_id=request_id)
     finally:
         state.running -= 1
 

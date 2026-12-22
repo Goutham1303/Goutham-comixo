@@ -9,13 +9,14 @@ from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Header, Request, Security
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rag.agent.contracts import ChatRequest, ChatResponse
 from rag.agent.errors import ChatError, deadline_error
 from rag.agent.service import live_service
 from rag.agent.settings import chat_settings, settings_values
+from rag.api.public_errors import http_error_response, public_error_response
 from rag.indexing.inputs import IndexingError
 from rag.indexing.providers import PROVIDER_GUARD
 
@@ -46,30 +47,22 @@ def create_app(service=None, tokens=None):
         if service is None:
             slot[0] = None
 
-    app = FastAPI(title="Cookr RAG", lifespan=lifespan)
+    app = FastAPI(title="Cookr RAG", lifespan=lifespan, docs_url=None,
+                  redoc_url=None, openapi_url=None)
 
     @app.get("/health/live")
     def liveness() -> dict[str, str]:
         return {"status": "ok"}
 
+    app.add_exception_handler(StarletteHTTPException, http_error_response)
+
     @app.exception_handler(ChatError)
     async def chat_error(request: Request, exc: ChatError):
-        request_id = getattr(request.state, "request_id", None)
-        return JSONResponse(
-            status_code=exc.status,
-            content={**({"provider_diagnostic": exc.provider_diagnostic} if hasattr(exc, "provider_diagnostic") else {}),
-                     **({"trace_id": exc.trace_id} if getattr(exc, "trace_id", None) else {}),
-                     **({"retry_after": exc.retry_after} if getattr(exc, "retry_after", None) is not None else {}),
-                     "error": exc.code, "message": str(exc), "retryable": exc.retryable, "request_id": request_id},
-            headers={"WWW-Authenticate": "Bearer"} if exc.status == 401 else None,
-        )
+        return public_error_response(request, exc)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
-        return JSONResponse(status_code=422, content={
-            "error": "invalid_request", "message": "Send a nonempty question up to 2000 characters and valid UUIDs.",
-            "retryable": False,
-        })
+        return public_error_response(request, ChatError("invalid_request", 422, ""))
 
     @app.post("/v1/chat", response_model=ChatResponse)
     async def chat(

@@ -1,0 +1,167 @@
+"""Offline G5/G6 checks for the inner API and the real root-mounted wrapper."""
+
+import logging
+from contextlib import contextmanager
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from deploy.runtime import deployment
+from rag.agent.contracts import ChatResponse
+from rag.agent.errors import ChatError
+from rag.api.main import create_app
+
+TOKEN = "SyntheticTestToken12345678901234567890"
+TRACE = "a" * 32
+PRIVATE = ("PRIVATE_PROVIDER_ERROR", "PRIVATE_DIAGNOSTIC", "PRIVATE_CODE")
+CASES = {
+    "provider_throttled": (429, True),
+    "provider_invalid_request": (502, False),
+    "provider_failure": (503, True),
+    "provider_timeout": (504, True),
+    "checkpoint_unavailable": (503, True),
+    "invalid_model_response": (502, False),
+    "thread_not_found": (404, False),
+    "thread_busy": (409, True),
+    "idempotency_conflict": (409, False),
+    "deadline_exceeded": (504, True),
+    "auth_unconfigured": (503, False),
+    "PRIVATE_CODE": (500, False),
+}
+
+
+class FakeService:
+    collection = "fixture_collection"
+    deadline = 30
+    delay = 9.2
+
+    def run(self, owner, body, request_id, *, deadline):
+        question = body.question
+        if question == "test-success":
+            return ChatResponse(
+                request_id=request_id, thread_id=uuid4(),
+                outcome="insufficient_evidence", text="Synthetic response.", citations=[],
+            )
+        if question == "unexpected":
+            raise RuntimeError(PRIVATE[0])
+        status, retryable = CASES[question]
+        error = ChatError(question, status, PRIVATE[0], retryable=retryable)
+        error.trace_id = TRACE
+        error.provider_diagnostic = {"stage": "verify", "schema_name": PRIVATE[1]}
+        if status == 429:
+            error.retry_after = self.delay
+        raise error
+
+
+@pytest.fixture(params=["inner", "mounted"])
+def api(request, monkeypatch):
+    service = FakeService()
+
+    @contextmanager
+    def factory():
+        yield service
+
+    if request.param == "mounted":
+        monkeypatch.setenv("COOKR_DEV_AUTH_TOKEN", TOKEN)
+        monkeypatch.setattr("deploy.runtime.require_staging", lambda: {})
+        monkeypatch.setattr("deploy.runtime.suppress_provider_logs", lambda: None)
+        app = deployment(service_factory=factory, verify=lambda: SimpleNamespace(collection=service.collection))
+    else:
+        app = create_app(service=service, tokens={TOKEN: "fixture-owner"})
+    with TestClient(app) as client:
+        yield client, service, request.param
+
+
+def send(client, question):
+    request_id = str(uuid4())
+    response = client.post(
+        "/v1/chat", json={"question": question},
+        headers={"Authorization": f"Bearer {TOKEN}", "Idempotency-Key": request_id},
+    )
+    return response, request_id
+
+
+@pytest.mark.parametrize("path", ["/docs", "/openapi.json", "/redoc", "/docs/oauth2-redirect"])
+def test_documentation_is_not_public(api, path):
+    client, _, _ = api
+    response = client.get(path, follow_redirects=False)
+    assert response.status_code == 404
+    assert set(response.json()) == {"error", "message", "request_id"}
+
+
+@pytest.mark.parametrize("code", list(CASES))
+def test_public_error_does_not_expose_internal_details(api, code, caplog):
+    client, _, _ = api
+    status, _ = CASES[code]
+    with caplog.at_level(logging.INFO, logger="rag.api.public_errors"):
+        response, request_id = send(client, code)
+    body = response.json()
+    allowed = {"error", "message", "request_id"}
+    if status == 429:
+        assert response.headers["Retry-After"] == "10"
+    else:
+        assert "Retry-After" not in response.headers
+    assert set(body) == allowed
+    assert response.status_code == status
+    assert body["error"] == ("internal_error" if code == "PRIVATE_CODE" else code)
+    assert body["request_id"] == request_id
+    assert response.headers["Cache-Control"] == "no-store"
+    assert all(marker not in response.text and marker not in caplog.text for marker in PRIVATE)
+    assert TRACE not in response.text
+    assert request_id in caplog.text and TRACE in caplog.text
+
+
+@pytest.mark.parametrize("delay", [-1, float("inf"), float("nan"), "10", True, 86401])
+def test_invalid_retry_hint_is_not_exposed(api, delay):
+    client, service, _ = api
+    service.delay = delay
+    response, _ = send(client, "provider_throttled")
+    assert response.status_code == 429
+    assert set(response.json()) == {"error", "message", "request_id"}
+    assert "Retry-After" not in response.headers
+
+
+def test_functionality_and_generic_exception(api):
+    client, _, variant = api
+    assert client.get("/health/live").status_code == 200
+    if variant == "mounted":
+        assert client.get("/health/ready").status_code == 200
+
+    unauthenticated = client.post("/v1/chat", json={"question": "test-success"})
+    assert unauthenticated.status_code == 401
+    assert set(unauthenticated.json()) == {"error", "message", "request_id"}
+    assert unauthenticated.headers["WWW-Authenticate"] == "Bearer"
+    invalid, _ = send(client, "")
+    assert invalid.status_code == 422
+    assert set(invalid.json()) == {"error", "message", "request_id"}
+    assert invalid.json()["error"] == "invalid_request"
+    assert invalid.headers["Cache-Control"] == "no-store"
+
+    response, request_id = send(client, "test-success")
+    assert response.status_code == 200
+    assert response.json()["request_id"] == request_id
+
+    unexpected, _ = send(client, "unexpected")
+    assert unexpected.status_code == 500
+    assert set(unexpected.json()) == {"error", "message", "request_id"}
+    assert unexpected.json()["error"] == "internal_error"
+    assert PRIVATE[0] not in unexpected.text
+
+
+def test_method_not_allowed_contract(api):
+    client, _, _ = api
+    response = client.get("/v1/chat")
+    assert response.status_code == 405
+    assert "POST" in response.headers["Allow"]
+    assert set(response.json()) == {"error", "message", "request_id"}
+
+
+def test_unready_deployment_contract():
+    app = deployment()
+    # Do not start live dependencies; the root wrapper is intentionally unready.
+    response = TestClient(app).post("/v1/chat", json={"question": "test"})
+    assert response.status_code == 503
+    assert set(response.json()) == {"error", "message", "request_id"}
+    assert response.json()["error"] == "staging_unavailable"

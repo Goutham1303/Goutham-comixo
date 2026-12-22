@@ -66,7 +66,34 @@ If a response is lost, replay the same request body with the same idempotency ke
 | `409` | The thread is busy or the idempotency key conflicts with an earlier request. |
 | `422` | The request is invalid. |
 | `429` | A provider is throttling requests. |
-| `502`, `503`, `504` | Provider or service failure. Errors include a code and a retryable flag. The overall deadline has a distinct `504` code. |
+| `502`, `503`, `504` | Provider or service failure. Errors include a stable code, generic message and request ID. The overall deadline has a distinct `504` code. |
+
+### Public API hygiene (G5 and G6)
+
+Both the standalone chat API and the root-mounted deployment disable Swagger,
+ReDoc, the OAuth redirect helper and the public OpenAPI schema. These paths
+return 404 once the service is ready. Local HTTP clients continue to work.
+
+Public chat errors expose exactly `error`, `message`, and `request_id`.
+A valid retry delay may be returned for throttling or unavailability only
+in the standard `Retry-After` header. Retryability remains internal.
+The widget uses the same three-field error payload; NDJSON error events keep
+the failure status in the surrounding event envelope, not the error payload.
+Health probes retain their separate operational readiness schema. Error responses use `Cache-Control: no-store`; 401
+responses retain the Bearer challenge. Unknown internal codes fall back to a
+generic error. No raw exception message, provider diagnostic object or
+internal trace ID is returned. Existing HTTP status and retry semantics remain
+unchanged.
+
+Operators correlate errors with the request ID in server logs and Langfuse.
+Provider diagnostics remain internal; do not print raw exceptions, provider
+bodies, credentials, prompts, evidence or history. The development evaluation
+can derive a trace ID from successful response IDs; for failures use the
+request ID in internal telemetry instead of relying on a public trace ID.
+
+Run `python -m pytest -q tests/unit/test_public_api_hygiene.py` and the full
+unit suite before deployment. Verify the four documentation paths return 404
+against the actual staging ingress after rollout.
 
 ## How the graph grounds answers
 

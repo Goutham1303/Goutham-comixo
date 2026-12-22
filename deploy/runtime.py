@@ -5,12 +5,14 @@ import os
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from time import monotonic
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from evals.validate import MANIFEST_PATH
+from rag.agent.errors import ChatError
 from rag.agent.service import live_service, suppress_provider_logs
 from rag.api.main import create_app
+from rag.api.public_errors import public_error_response
 from rag.indexing.inputs import (
     ALIAS,
     ENV_PATH,
@@ -132,7 +134,9 @@ def deployment(service_factory=staging_service, verify=verify_artifacts):
     async def chat_routes(scope, receive, send):
         chat_app = app.state.chat_app
         if chat_app is None:
-            response = JSONResponse({"error": "staging_unavailable"}, status_code=503)
+            response = public_error_response(
+                Request(scope, receive=receive), ChatError("staging_unavailable", 503, "")
+            )
             await response(scope, receive, send)
         else:
             await chat_app(scope, receive, send)

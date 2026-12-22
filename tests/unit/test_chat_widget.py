@@ -96,8 +96,12 @@ def test_widget_only_allows_registered_sites_and_configured_frame_origins(widget
     for suffix in ("", "?site=unknown", "?site=cookr&site=other", "?site=https://example.com/a.pdf"):
         assert client.get("/widget" + suffix).status_code == 404
     assert client.get("/widget/assets/chat-renderer.js").status_code == 200
-    assert client.get("/widget/assets/widget.html").status_code == 404
-    assert client.post("/api/documents", files={"file": b"file"}).status_code == 404
+    missing = client.get("/widget/assets/widget.html")
+    assert missing.status_code == 404
+    assert set(missing.json()) == {"error", "message", "request_id"}
+    unknown_route = client.post("/api/documents", files={"file": b"file"})
+    assert unknown_route.status_code == 404
+    assert set(unknown_route.json()) == {"error", "message", "request_id"}
     assert client.post("/widget/session?site=cookr", headers={"Origin": HOST}).status_code == 403
 
 
@@ -130,6 +134,8 @@ def test_widget_rejects_expired_tokens_large_requests_and_private_errors(widget,
     service.fail = True
     reply = client.post("/widget/chat?site=cookr", headers=headers, json=data)
     assert reply.status_code == 503 and "PRIVATE" not in reply.text
+    assert set(reply.json()) == {"error", "message", "request_id"}
+    assert reply.json()["request_id"] == headers["Idempotency-Key"]
     expiry = int(session.split(".")[1])
     monkeypatch.setattr("cookr_widget.app.time", lambda: expiry)
     assert settings.owner(session, service.releases["cookr"]) is None
@@ -144,6 +150,7 @@ def test_widget_bounds_session_issuance_and_chat_attempts(widget, monkeypatch):
         assert client.post("/widget/chat?site=cookr", headers=headers, json={"question": "Hello"}).status_code == 200
     rejected = client.post("/widget/chat?site=cookr", headers=headers, json={"question": "Hello"})
     assert rejected.status_code == 429 and rejected.headers["retry-after"] == "59"
+    assert set(rejected.json()) == {"error", "message", "request_id"}
     assert len(service.calls) == 8
     for _ in range(11):
         token(client)
@@ -216,12 +223,15 @@ def test_widget_stream_failure_has_safe_terminal_event(widget):
     events = [json.loads(line) for line in response.text.splitlines()]
     assert all(event["type"] == "progress" for event in events[:-1])
     assert events[-1]["type"] == "error"
-    assert events[-1]["data"]["status"] == 503 and events[-1]["data"]["code"] == "chat_unavailable"
+    assert events[-1]["status"] == 503 and events[-1]["data"]["error"] == "chat_unavailable"
+    assert set(events[-1]["data"]) == {"error", "message", "request_id"}
+    assert events[-1]["data"]["request_id"] == headers["Idempotency-Key"]
     assert "PRIVATE" not in response.text and client.app.state.running == 0
 
     rejected = client.post("/widget/chat?site=cookr", headers={**headers, "Authorization": "Bearer invalid"},
                            json={"question": "What is Cookr?"})
-    assert rejected.status_code == 401 and rejected.json()["code"] == "session_expired"
+    assert rejected.status_code == 401 and rejected.json()["error"] == "session_expired"
+    assert set(rejected.json()) == {"error", "message", "request_id"}
 
 
 def test_published_sites_are_isolated_and_stale_tokens_cannot_cross_versions(widget):

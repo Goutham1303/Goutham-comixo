@@ -13,7 +13,7 @@ async function readChatStream(response, onProgress, makeError) {
         const event = JSON.parse(line);
         if (event.type === "progress") onProgress(event.message);
         if (event.type === "answer") return event.data;
-        if (event.type === "error") throw makeError(event.data);
+        if (event.type === "error") throw makeError(event.data, event.status);
       }
     }
   } finally {
