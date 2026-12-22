@@ -87,6 +87,70 @@ The graph treats retrieved text and conversation history as data. Conversation h
 
 The application checks the deadline before provider calls and before committing the database transaction.
 
+## OpenRouter provider data controls (production launch)
+
+Use only the team-approved, funded OpenRouter account and authorized production
+API key. The current evaluated model is `google/gemini-3.5-flash-lite`;
+re-verify endpoint eligibility and obtain approval before switching models.
+
+Before public traffic is enabled, the account owner must verify:
+
+- Purchased credits, sufficient balance, and the exact deployed key's account.
+- [Privacy settings](https://openrouter.ai/settings/privacy): disable training
+  and optional input/output content logging; enforce ZDR for applicable model
+  groups, including Google; select **ZDR only**, not Allow Safety Retention.
+- At least one eligible paid endpoint supports the requested structured JSON
+  output and all other request parameters under that account's privacy policy.
+  Check the [ZDR guide](https://openrouter.ai/docs/guides/features/zdr),
+  model endpoints and the `/api/v1/endpoints/zdr` preview, then run a
+  synthetic live smoke test with the actual key. Endpoint availability can change.
+- Review the provider's disclosed legal retention exceptions against the launch
+  requirement with the lead. ZDR means no routine content retention, not an
+  independent guarantee that no data is ever retained under any circumstances.
+
+Every request from `OpenRouterChat.ask()` has this mandatory provider block:
+
+```json
+{
+  "provider": {
+    "require_parameters": true,
+    "data_collection": "deny",
+    "zdr": true
+  }
+}
+```
+
+There is no environment toggle to weaken the block. The adapter constructs the
+payload once and reuses it for bounded transport retries. OpenRouter may route
+among eligible endpoints; our application must never remove privacy constraints
+or substitute a less restrictive model/provider to recover from failure.
+
+If no eligible endpoint is available, fail closed: preserve the existing
+sanitized service error and retryability classification; do not return a fabricated
+answer or retry non-transient failures. The existing retry limit and deadline
+apply to transient errors. Do not expose raw provider bodies, credentials,
+visitor prompts, evidence or history in public errors or operational logs.
+Keep `TRACE_CONTENT=false` in deployed environments. Public API error hygiene
+must also be verified separately before launch.
+
+Run from the repository root:
+
+```powershell
+python -m pytest -q tests/unit/test_openrouter_chat.py
+python -m pytest -q tests/unit
+python -m evals.answers --smoke
+```
+
+The mock tests verify the outgoing policy, retry payload equality, fail-closed
+behaviour and redaction of provider errors. They do not verify real account
+funding, privacy settings or actual endpoint eligibility. Record those checks
+and the synthetic live smoke result as release evidence without recording keys
+or visitor content.
+
+Scope: these flags protect OpenRouter chat calls only. Direct embedding calls,
+Qdrant retrieval, Langfuse tracing, Neon storage and any future reranker have
+separate data handling requirements and must be reviewed before public launch.
+
 ## Conversation state and traces
 
 Use `DATABASE_DIRECT_URL` for schema setup and the LangGraph checkpointer. The API uses a small client-side pool of direct Neon connections so ownership checks, thread locking, checkpoints, and receipts can share a transaction. `DATABASE_URL` is the server-pooled endpoint for ordinary application queries. The service can restore the bounded committed history after a restart once it checks thread ownership.
