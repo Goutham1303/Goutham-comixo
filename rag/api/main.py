@@ -16,7 +16,7 @@ from rag.agent.contracts import ChatRequest, ChatResponse
 from rag.agent.errors import ChatError, deadline_error
 from rag.agent.service import live_service
 from rag.agent.settings import chat_settings, settings_values
-from rag.api.public_errors import http_error_response, public_error_response
+from rag.api.public_errors import PublicErrorMiddleware, http_error_response, public_error_response
 from rag.indexing.inputs import IndexingError
 from rag.indexing.providers import PROVIDER_GUARD
 
@@ -49,6 +49,7 @@ def create_app(service=None, tokens=None):
 
     app = FastAPI(title="Cookr RAG", lifespan=lifespan, docs_url=None,
                   redoc_url=None, openapi_url=None)
+    app.add_middleware(PublicErrorMiddleware)
 
     @app.get("/health/live")
     def liveness() -> dict[str, str]:

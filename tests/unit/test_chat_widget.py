@@ -1,9 +1,10 @@
 import json
+import logging
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from threading import Event
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -253,3 +254,30 @@ def test_published_sites_are_isolated_and_stale_tokens_cannot_cross_versions(wid
         assert client.post("/widget/chat?site=cookr", headers=fresh, json=data).status_code == 200
     assert service.retrievers[-1] == ("Cookr", str(service.releases["cookr"].doc_id))
     assert len(service.index_loads) == 3
+
+
+@pytest.mark.parametrize("path,method", [
+    ("/widget?site=cookr", "GET"),
+    ("/widget/session?site=cookr", "POST"),
+    ("/widget/chat?site=cookr", "POST"),
+])
+def test_unexpected_registry_error_uses_public_contract(widget, monkeypatch, caplog, path, method):
+    client, _, _ = widget
+    private = "PRIVATE_REGISTRY_FAILURE"
+
+    def broken_registry(site):
+        raise RuntimeError(private)
+
+    monkeypatch.setattr(client.app.state.registry, "get", broken_registry)
+    with caplog.at_level(logging.INFO, logger="rag.api.public_errors"):
+        response = client.request(method, path, headers=HEADERS)
+    assert response.status_code == 500
+    body = response.json()
+    assert set(body) == {"error", "message", "request_id"}
+    assert body["error"] == "internal_error"
+    assert body["message"] == "Something went wrong. Please try again later."
+    assert str(UUID(body["request_id"])) == body["request_id"]
+    assert response.headers["Cache-Control"] == "no-store"
+    assert body["request_id"] in caplog.text
+    assert private not in response.text and private not in caplog.text
+    assert client.get("/health/live").status_code == 200

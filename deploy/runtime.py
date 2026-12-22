@@ -12,7 +12,7 @@ from evals.validate import MANIFEST_PATH
 from rag.agent.errors import ChatError
 from rag.agent.service import live_service, suppress_provider_logs
 from rag.api.main import create_app
-from rag.api.public_errors import public_error_response
+from rag.api.public_errors import PublicErrorMiddleware, public_error_response
 from rag.indexing.inputs import (
     ALIAS,
     ENV_PATH,
@@ -120,6 +120,7 @@ def deployment(service_factory=staging_service, verify=verify_artifacts):
                 app.state.chat_app = None
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(PublicErrorMiddleware)
     app.state.chat_app = None
 
     @app.get("/health/live")

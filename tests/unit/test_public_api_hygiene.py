@@ -1,9 +1,10 @@
 """Offline G5/G6 checks for the inner API and the real root-mounted wrapper."""
 
+import asyncio
 import logging
 from contextlib import contextmanager
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +13,7 @@ from deploy.runtime import deployment
 from rag.agent.contracts import ChatResponse
 from rag.agent.errors import ChatError
 from rag.api.main import create_app
+from rag.api.public_errors import PublicErrorMiddleware
 
 TOKEN = "SyntheticTestToken12345678901234567890"
 TRACE = "a" * 32
@@ -165,3 +167,62 @@ def test_unready_deployment_contract():
     assert response.status_code == 503
     assert set(response.json()) == {"error", "message", "request_id"}
     assert response.json()["error"] == "staging_unavailable"
+
+
+def test_unexpected_error_before_chat_service(api, monkeypatch, caplog):
+    client, _, _ = api
+
+    def unexpected_auth(*args):
+        raise RuntimeError(PRIVATE[0])
+
+    monkeypatch.setattr("rag.api.main.authenticate", unexpected_auth)
+    with caplog.at_level(logging.INFO, logger="rag.api.public_errors"):
+        response, request_id = send(client, "test-success")
+    assert response.status_code == 500
+    assert response.json() == {
+        "error": "internal_error",
+        "message": "Something went wrong. Please try again later.",
+        "request_id": request_id,
+    }
+    assert response.headers["Cache-Control"] == "no-store"
+    assert request_id in caplog.text
+    assert PRIVATE[0] not in response.text and PRIVATE[0] not in caplog.text
+    assert client.get("/health/live").status_code == 200
+
+
+def test_unexpected_error_in_deployment_wrapper(caplog):
+    app = deployment()
+
+    async def broken_app(scope, receive, send):
+        raise RuntimeError(PRIVATE[0])
+
+    app.state.chat_app = broken_app
+    with caplog.at_level(logging.INFO, logger="rag.api.public_errors"):
+        response = TestClient(app).post("/v1/chat", json={"question": "test"})
+    assert response.status_code == 500
+    assert set(response.json()) == {"error", "message", "request_id"}
+    assert response.json()["error"] == "internal_error"
+    request_id = response.json()["request_id"]
+    assert str(UUID(request_id)) == request_id
+    assert request_id in caplog.text and PRIVATE[0] not in caplog.text
+    assert PRIVATE[0] not in response.text
+
+
+def test_no_second_response_if_stream_already_started(caplog):
+    sent = []
+
+    async def broken_stream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        raise RuntimeError(PRIVATE[0])
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    async def send_message(message):
+        sent.append(message)
+
+    with pytest.raises(RuntimeError, match="Unexpected failure after HTTP response started") as error:
+        asyncio.run(PublicErrorMiddleware(broken_stream)({"type": "http"}, receive, send_message))
+    assert error.value.__suppress_context__
+    assert PRIVATE[0] not in str(error.value) and PRIVATE[0] not in caplog.text
+    assert len(sent) == 1 and sent[0]["type"] == "http.response.start"

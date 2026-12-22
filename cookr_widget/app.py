@@ -27,7 +27,7 @@ from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError, deadline_error
 from rag.agent.service import live_service
 from rag.api.chat_progress import CHAT_PROGRESS
-from rag.api.public_errors import http_error_response
+from rag.api.public_errors import PublicErrorMiddleware, http_error_response
 from deploy.runtime import service_factory_with_budget, verify_checkpoint_schema
 from rag.indexing.inputs import ENV_PATH, IndexingError, read_environment
 from rag.indexing.providers import PROVIDER_GUARD
@@ -187,6 +187,7 @@ def create_app(service_factory=widget_service, *, settings=None, registry_factor
                     await asyncio.gather(*app.state.chat_tasks, return_exceptions=True)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(PublicErrorMiddleware)
 
     app.add_exception_handler(StarletteHTTPException, http_error_response)
 
@@ -252,6 +253,7 @@ def create_app(service_factory=widget_service, *, settings=None, registry_factor
             request_id = UUID(request.headers.get("idempotency-key", ""))
         except ValueError:
             return error("A valid request ID is required.", 422, "invalid_request_id")
+        request.state.request_id = str(request_id)
 
         after = state.window.charge([(("owner", owner), 8)])
         if after is not None:

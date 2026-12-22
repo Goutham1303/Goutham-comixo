@@ -5,7 +5,9 @@ import math
 import re
 from uuid import uuid4
 
+from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from rag.agent.errors import ChatError
 
@@ -83,3 +85,42 @@ def http_error_response(request, exc):
         if allow:
             response.headers["Allow"] = allow
     return response
+
+
+class PublicErrorMiddleware:
+    """Catch unhandled HTTP failures before the response starts.
+
+    Keep the boundary inside Starlette's server-error middleware so ordinary
+    pre-response failures do not get re-raised into server exception logs.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        started = False
+
+        async def track_start(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, track_start)
+        except Exception:
+            request = Request(scope, receive=receive)
+            request_id = getattr(request.state, "request_id", None) or str(uuid4())
+            request.state.request_id = request_id
+            # Do not log the exception, traceback, headers or request content.
+            LOG.error("unexpected HTTP failure request=%s response_started=%s", request_id, started)
+            if started:
+                # HTTP status and headers are already committed. Abort the
+                # response rather than sending a second header or fake success.
+                raise RuntimeError("Unexpected failure after HTTP response started.") from None
+            response = public_error_response(request, ChatError("internal_error", 500, ""))
+            await response(scope, receive, send)

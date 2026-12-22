@@ -79,6 +79,11 @@ A valid retry delay may be returned for throttling or unavailability only
 in the standard `Retry-After` header. Retryability remains internal.
 The widget uses the same three-field error payload; NDJSON error events keep
 the failure status in the surrounding event envelope, not the error payload.
+An HTTP error boundary also normalizes unexpected application failures before
+response headers are sent, with a safe request ID in logs and no raw exception.
+If a stream has already started, the connection must fail safely rather than
+trying to send a second HTTP response; the client handles an interrupted stream.
+Startup/lifespan failures are not converted into HTTP responses.
 Health probes retain their separate operational readiness schema. Error responses use `Cache-Control: no-store`; 401
 responses retain the Bearer challenge. Unknown internal codes fall back to a
 generic error. No raw exception message, provider diagnostic object or
