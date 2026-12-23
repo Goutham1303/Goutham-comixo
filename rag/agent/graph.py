@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from time import monotonic, perf_counter, time_ns
-from typing import Any, Protocol, TypedDict, TypeVar
+from typing import Any, NotRequired, Protocol, TypedDict, TypeVar, cast
 from pydantic import BaseModel
 from uuid import UUID, uuid4
 
@@ -289,6 +289,42 @@ class State(TypedDict, total=False):
     result: ChatResponse
 
 
+# StateGraph merges partial node updates, so State must remain total=False.
+# These narrow views describe the keys supplied by preceding nodes. Casts
+# document those graph invariants without changing runtime access or defaults.
+class _InputState(TypedDict):
+    question: str
+    history: list[Message]
+
+
+class _PreparedInputState(_InputState):
+    original_question: str
+    history_omitted: bool
+
+
+class _QueryState(TypedDict):
+    query: str
+
+
+class _EvidenceState(TypedDict):
+    question: str
+    evidence: dict[str, RankedChunk]
+
+
+class _DraftState(_EvidenceState):
+    assessment: Assessment
+    draft: Draft
+
+
+class _AssessmentUpdate(TypedDict):
+    assessment: Assessment
+    clarification: NotRequired[str]
+
+
+class _HybridRetriever(Protocol):
+    def hybrid(self, question: str, /, *, fusion: str) -> list[RankedChunk]: ...
+
+
 def question_text(value):
     value = value.strip()
     if value.count("?") != 1 or not value.endswith("?") or not 5 <= len(value) <= 300:
@@ -298,7 +334,8 @@ def question_text(value):
 
 def prepare_input(state: State, turn: Turn) -> State:
     """Entry node for the bounded graph, not the legacy route."""
-    prepared = prepare_context(state["question"], state["history"])
+    inputs = cast(_InputState, state)
+    prepared = prepare_context(inputs["question"], inputs["history"])
     turn.context_metrics = prepared.metrics()
     return {
         "original_question": prepared.original_question,
@@ -422,7 +459,7 @@ def validate_resolve_scope(
     state: State, turn: Turn, decision: ResolveScopeDecision, *, prepared_followup: str | None = None,
 ) -> State:
     """Validate routing locally and fail closed on explicit policy conflicts."""
-    original = state["original_question"]
+    original = cast(_PreparedInputState, state)["original_question"]
     company = turn.scoped_company
     resolved = decision.resolved_query.strip()
     allowed = decision.in_scope_question.strip()
@@ -530,14 +567,15 @@ def validate_resolve_scope(
 
 def resolve_scope(state: State, turn: Turn) -> State:
     """Call 1 of the bounded graph; consume prepared history only here."""
+    inputs = cast(_PreparedInputState, state)
     prepared_followup = cookr_availability_followup(
-        state["question"], state["history"], company_name=turn.scoped_company,
+        inputs["question"], inputs["history"], company_name=turn.scoped_company,
     )
     data = {
         **scope_context(turn),
-        "question": state["question"],
-        "history": [message.model_dump() for message in state["history"]],
-        "history_omitted": state["history_omitted"],
+        "question": inputs["question"],
+        "history": [message.model_dump() for message in inputs["history"]],
+        "history_omitted": inputs["history_omitted"],
     }
     if prepared_followup:
         data["prepared_followup_question"] = prepared_followup
@@ -564,7 +602,8 @@ def bounded_retrieve(state: State, turn: Turn) -> State:
         raise invalid_model("retrieve", "retrieval requires a single validated scope decision")
     turn.guard()
     turn.bounded_retrieval_started = True
-    hits = turn.retriever.hybrid(state["query"], fusion="dbsf")
+    retriever = cast(_HybridRetriever, turn.retriever)
+    hits = retriever.hybrid(cast(_QueryState, state)["query"], fusion="dbsf")
     settings = getattr(turn.retriever, "settings", None)
     prepared = prepare_evidence(
         hits, turn.evidence_nonce, limit=getattr(settings, "final_k", EVIDENCE_LIMIT),
@@ -627,12 +666,13 @@ def after_bounded_retrieve(state: State) -> str:
 
 def bounded_source_data(state: State) -> dict:
     """The permitted standalone question and whole passages, without duplicate query/history."""
-    evidence = state["evidence"]
+    inputs = cast(_EvidenceState, state)
+    evidence = inputs["evidence"]
     if (not evidence or len(evidence) > EVIDENCE_LIMIT
             or evidence_bytes(evidence) > MAX_EVIDENCE_BYTES
             or after_resolve_scope(state) != "retrieve"):
         raise invalid_model("assess_generate", "invalid prepared evidence context")
-    return {"question": state["question"], "evidence": model_evidence(evidence)}
+    return {"question": inputs["question"], "evidence": model_evidence(evidence)}
 
 
 def source_data(state):
@@ -645,7 +685,7 @@ def source_data(state):
     }
 
 
-def check_assessment(grade, evidence, *, stage):
+def check_assessment(grade: Assessment, evidence: dict[str, RankedChunk], *, stage: str) -> _AssessmentUpdate:
     if grade.outcome == "clarification":
         if grade.supported_facts or grade.requested_details:
             raise invalid_model(stage, "clarification included facts or requested details")
@@ -773,9 +813,10 @@ def bounded_assess_generate(state: State, turn: Turn) -> State:
     response = turn.ask("assess_generate", prompts.BOUNDED_ASSESS_GENERATE, BoundedAssessedDraft, data)
     try:
         assessment, draft = unpack_bounded_assessment(response)
-        result = check_assessment(assessment, state["evidence"], stage="assess_generate")
+        evidence = cast(_EvidenceState, state)["evidence"]
+        result = check_assessment(assessment, evidence, stage="assess_generate")
         # All bank citations must belong to this turn, even if not selected.
-        if any(source.evidence_id not in state["evidence"]
+        if any(source.evidence_id not in evidence
                for fact in response.facts for source in fact.sources):
             raise invalid_model("assess_generate", "fact lacks a current evidence ID")
     except ChatError:
@@ -793,7 +834,7 @@ def bounded_assess_generate(state: State, turn: Turn) -> State:
         "assessment_source_quotes": sum(len(claim.sources) for claim in draft.claims) if draft else 0,
     }
     # Explicitly reset validity. A model-produced draft is never a verified answer.
-    return {**result, **({"draft": draft} if draft is not None else {}), "repair": False, "valid": False}
+    return cast(State, {**result, **({"draft": draft} if draft is not None else {}), "repair": False, "valid": False})
 
 
 def after_bounded_assess_generate(state: State) -> str:
@@ -822,8 +863,9 @@ def bounded_local_failure(state: State, turn: Turn) -> str | None:
             or has_restricted_financials(text, turn.scoped_company)
             or ("restricted_health" in turn.scope_reasons and PERSONAL_SUITABILITY.search(text))
         )
+    inputs = cast(_DraftState, state)
     return local_draft_failure(
-        state["assessment"], state["draft"], state["evidence"], turn.evidence_nonce, restricted,
+        inputs["assessment"], inputs["draft"], inputs["evidence"], turn.evidence_nonce, restricted,
     )
 
 
@@ -868,8 +910,9 @@ def verify(state: State, turn: Turn) -> State:
         }
         return {"local_valid": False, "valid": False, "validation_error": failure}
 
-    assessment = state["assessment"]
-    claims = state["draft"].claims
+    inputs = cast(_DraftState, state)
+    assessment = inputs["assessment"]
+    claims = inputs["draft"].claims
     facts = assessment.supported_facts
     data.update({
         "supported_facts": [fact.model_dump() for fact in facts],
