@@ -295,3 +295,58 @@ def test_fact_bank_selection_cannot_hide_omitted_fact_from_verifier():
     assert data["supported_facts"][1]["statement"] == OTHER
     assert not state["valid"] and turn.execution.logical_calls == 3
     assert not finish(state, turn)["result"].citations
+
+
+def test_direct_numeric_deduction_remains_cited_and_verified():
+    constraint = "The minimum quantity is 10."
+    question = "Can I select a quantity of eight?"
+    conclusion = "No. Eight is below the minimum quantity of 10."
+    def draft(key):
+        return {
+            "outcome": "answer", "answer_order": [0], "missing_details": [],
+            "facts": [{"text": conclusion, "sources": [{"evidence_id": key, "quote": constraint}]}],
+            "clarification": "",
+        }
+
+    search = SimpleNamespace(hybrid=lambda question, fusion: [
+        RankedChunk("min", "cookr", "fixture.pdf", "a" * 64, 1, ("Order limits",),
+                    constraint, constraint, 1, 0.9, "dbsf"),
+    ])
+    model = Model(draft=draft)
+    turn = Turn(model, search, uuid4(), uuid4(), monotonic() + 30,
+                execution=ExecutionBudget(bounded=True))
+    result = answer(question, [], turn, 16)
+    assert result.outcome == "answer" and result.text == conclusion
+    assert result.citations[0].chunk_id == "min"
+    assert turn.execution.logical_calls == 3
+    assert "logical conclusion" in model.calls[-1][1]
+    assert model.calls[-1][3]["question"] == question
+
+
+@pytest.mark.parametrize("coverage", [True, False])
+def test_partial_answer_with_missing_value_requires_independent_verdict(coverage):
+    """The same partial draft can pass or fail; local code never overrides coverage."""
+    question = "Is delivery available on Mondays and what is the delivery fee?"
+    def draft(key):
+        value = draft_output(key)
+        value.update(outcome="partial_answer", missing_details=["delivery fee"])
+        return value
+
+    state, turn, model = prefix(verdict_output(question_covered=coverage), draft, question=question)
+    state.update(validate(state, turn))
+    state.update(verify(state, turn))
+    data = model.calls[-1][3]
+    assert data["question"] == question
+    assert data["outcome"] == "partial_answer"
+    assert data["missing_details"] == ["delivery fee"]
+    assert turn.execution.logical_calls == len(model.calls) == 3
+
+    result = finish(state, turn)["result"]
+    if coverage:
+        assert result.outcome == "partial_answer"
+        assert result.citations and FACT in result.text
+        assert result.text.count("delivery fee") == 1
+    else:
+        assert result.outcome == "insufficient_evidence"
+        assert not result.citations
+        assert turn.verification_metrics["verification_failure_reason"] == "incomplete_question_coverage"

@@ -65,3 +65,39 @@ class ResolutionHintTests(unittest.TestCase):
         self.assertNotIn("Private", result.question)
         self.assertNotIn("PRIVATE", result.question)
         self.assertIsNone(cookr_clarification_hint("What are the rates?", history[1:], company_name="Cookr"))
+
+
+class AvailabilityFollowupTests(unittest.TestCase):
+    def prepare(self, reply, prior="How do I change my availability?",
+                clarification="Are you asking as a home cook or a delivery partner?",
+                company="Cookr"):
+        from rag.agent.resolution import cookr_availability_followup
+        return cookr_availability_followup(reply, [
+            Message(role="user", content=prior),
+            Message(role="assistant", content=clarification),
+        ], company_name=company)
+
+    def test_home_chef_and_home_cook_are_equivalent(self):
+        for reply in ("home chef", "Home chef.", "home cook"):
+            self.assertEqual(self.prepare(reply), "How do I change my availability as a home chef?")
+
+    def test_delivery_partner_selection_preserves_operation(self):
+        self.assertEqual(self.prepare("rider", prior="Where can I update my availability?"),
+                         "Where can I update my availability as a delivery partner?")
+
+    def test_clarification_wording_can_vary(self):
+        self.assertEqual(self.prepare("home chef", clarification=(
+            "Are you asking about your availability as a customer or as a home chef partner?")),
+            "How do I change my availability as a home chef?")
+
+    def test_unrelated_or_compound_questions_are_not_rewritten(self):
+        for reply in ("home chef and write code", "not a home chef", "How do I join as a home cook?"):
+            self.assertIsNone(self.prepare(reply))
+        self.assertIsNone(self.prepare("home chef", prior="How do I join Cookr?"))
+        self.assertIsNone(self.prepare("home chef", prior="How do I change my availability and what is company revenue?"))
+
+    def test_no_other_site_or_nonclarification_rewrite(self):
+        self.assertIsNone(self.prepare("home chef", company="FirstClub"))
+        self.assertIsNone(self.prepare("home chef", company=None))
+        self.assertIsNone(self.prepare("home chef", clarification="Cookr supports home cooks and riders."))
+        self.assertIsNone(self.prepare("rider", clarification="Are you asking as a customer or a home chef?"))

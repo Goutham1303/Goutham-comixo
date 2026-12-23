@@ -1,8 +1,8 @@
 """Conservative local ambiguity hints for the known Cookr marketplace.
 
 The model remains responsible for general reference resolution and scope.
-These narrow rules only prevent retrieval on clear instances of under-specified
-service/role questions. Neither history nor a hint can grant policy permission.
+These narrow rules clarify under-specified service/role questions and prepare
+explicit role selections. Neither history nor a hint can grant policy permission.
 """
 
 import re
@@ -71,3 +71,43 @@ def cookr_clarification_hint(
             "Are you asking about a home chef's cooking availability or a delivery partner's working hours?",
         )
     return None
+
+
+_CHEF_CHOICE = re.compile(r"(?:home[- ]?(?:chef|cook)(?: partner)?|chef|cook)", re.I)
+_RIDER_CHOICE = re.compile(r"(?:delivery[- ]partner|rider|delivery driver)", re.I)
+_CHEF_OPTION = re.compile(r"\b(?:home[- ]?(?:chef|cook)|chef|cook)\b", re.I)
+_RIDER_OPTION = re.compile(r"\b(?:delivery[- ]partner|rider|delivery driver)\b", re.I)
+
+
+def cookr_availability_followup(
+    question: str, history: Sequence[Message], *, company_name: str | None,
+) -> str | None:
+    """Reattach a bare role selection to the immediately preceding availability ask.
+
+    Only exact user role choices and a complete generic prior availability request
+    are eligible. Assistant history is used solely to recognize a preceding choice
+    question, never to establish facts or permission. Other topics/sites remain
+    with the general resolver.
+    """
+    if not company_name or company_name.strip().casefold() != "cookr" or len(history) < 2:
+        return None
+    prior, clarification = history[-2:]
+    if prior.role != "user" or clarification.role != "assistant":
+        return None
+    request = " ".join(prior.content.split())
+    if not _GENERIC_AVAILABILITY.fullmatch(request):
+        return None
+    choice = " ".join(question.split()).rstrip(".!?")
+    if _CHEF_CHOICE.fullmatch(choice):
+        role, option = "home chef", _CHEF_OPTION
+    elif _RIDER_CHOICE.fullmatch(choice):
+        role, option = "delivery partner", _RIDER_OPTION
+    else:
+        return None
+    prompt = " ".join(clarification.content.split())
+    if (not re.match(r"^(?:are you asking|which role|do you mean)\b", prompt, re.I)
+            or not prompt.endswith("?") or prompt.count("?") != 1
+            or not re.search(r"\bor\b", prompt, re.I) or not option.search(prompt)
+            or len(prompt) > 300):
+        return None
+    return f"{request.rstrip('?.!')} as a {role}?"

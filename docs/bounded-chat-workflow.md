@@ -90,3 +90,75 @@ use the classified permitted portion. Bounded private telemetry reports
 resolution_reason for a local ambiguity override or standalone preservation.
 No new chat completion, embedding, or Qdrant call is added. The original
 provider controls and 300-token classifier limit are unchanged.
+
+## Phase 8.3: evidence sufficiency and direct reasoning
+
+Assessment distinguishes evidence that answers a requested detail from
+evidence that merely concerns the same topic. A partial answer must
+actually answer at least one requested detail. The independent verifier
+checks that same requirement rather than accepting background as coverage.
+
+An explicit constraint in the source can support a direct conclusion using
+a hypothetical value in the permitted question (e.g. an order of eight
+does not meet a quoted minimum of ten). Exact source quotations, evidence
+IDs and independent verification are still required. This is prompted
+reasoning, not a deterministic arithmetic or entailment engine.
+
+For a narrow, explicit single question about live stock or application
+status, both the original input and allowed query must match the static
+source capability rule. Only after scope checks pass, the workflow can
+return a fixed insufficient-evidence message without retrieval. Compound,
+historical and document-specific questions are not intercepted by that
+rule. This assumes a static reference corpus, not a live inventory or
+hiring connector; revisit the rule if live data sources are introduced.
+Other current-status questions are assessed using the evidence prompts.
+
+The private assessment_reason identifies a local source-capability stop.
+No new LLM calls, retries, provider permissions, token limits or public
+error fields are introduced. Existing health and financial restrictions
+are unchanged. Validate with new checkpoints and the full evaluation.
+
+## Phase 8.4: outcome-aware coverage and answer completeness
+
+The Phase 8.3 live case cookr-036 produced a partial assessment with two
+supported facts, two claims and one missing detail. Local validation passed;
+the independent verifier reported zero unsupported or uncovered facts, valid
+missing labels and policy compliance, but rejected question coverage.
+This identifies the rejection dimension, not proof that the verdict was
+wrong: the rejected draft text and verifier rationale are not in telemetry.
+
+Coverage instructions now explicitly distinguish a complete answer from a
+complete partial response. The verifier receives the existing outcome,
+claim texts and missing_details; justified limitations count as coverage,
+not as answered facts. Omissions, answerable-but-marked-missing requests,
+unsupported claims and policy violations still fail. The independent
+negative verdict is never overridden. No schema or execution changes.
+
+Assessment instructions require explicit conclusions for feasibility and
+yes/no questions, coverage of substantive subrequests, and concise
+missing-detail labels rather than duplicating those labels as facts.
+This is a prompt-level improvement; live evaluation must establish its
+effect. Exact quotations and all previous controls remain unchanged.
+
+## Phase 8.6: widget conversation stabilization
+
+Manual widget tests exposed a role clarification whose short reply was
+misinterpreted as a new onboarding question, and mixed company/programming
+questions that sometimes lost the allowed company ask.
+
+For Cookr only, an exact bare role selection immediately after a matching
+generic availability request and role-choice clarification gets a prepared
+standalone follow-up. The first classifier sees that context, and only an
+unflagged, permitted retrieve decision may use the prepared query. Neither
+an assistant message nor a role choice grants policy permission or supersedes
+a refusal. Arbitrary, compound, stale and other-company queries are not
+reconstructed by the rule.
+
+The shared bounded classifier instructions explicitly preserve the pending
+action after a clarification, handle repeated self-contained questions as
+standalone even when history exists, and partition unrelated subtasks from
+independent allowed asks. The unfiltered resolved query and filtered allowed
+query remain distinct; existing local scope rejection checks are unchanged.
+Mixed-request reliability remains model-dependent and must be tested live.
+No additional calls, retries, schema fields in model outputs or public API
+changes are introduced.

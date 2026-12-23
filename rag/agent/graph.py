@@ -43,7 +43,8 @@ from rag.agent.context import prepare_context
 from rag.agent.errors import ChatError, deadline_error, invalid_model
 from rag.agent.evidence import MAX_EVIDENCE_BYTES, evidence_bytes, model_evidence, prepare_evidence
 from rag.agent.execution import ExecutionBudget
-from rag.agent.resolution import cookr_clarification_hint
+from rag.agent.resolution import cookr_availability_followup, cookr_clarification_hint
+from rag.agent.sufficiency import static_evidence_limit, static_limit_message
 from rag.agent.verification import local_draft_failure, verdict_failure
 from rag.indexing.providers import PROVIDER_GUARD
 from rag.retrieval.search import RankedChunk
@@ -276,6 +277,7 @@ class State(TypedDict, total=False):
     evidence: dict[str, RankedChunk]
     assessment: Assessment
     clarification: str
+    static_evidence_limit: str
     draft: Draft
     valid: bool
     local_valid: bool
@@ -416,7 +418,9 @@ def safe_bounded_clarification(text: str, turn: Turn) -> str:
     return safe
 
 
-def validate_resolve_scope(state: State, turn: Turn, decision: ResolveScopeDecision) -> State:
+def validate_resolve_scope(
+    state: State, turn: Turn, decision: ResolveScopeDecision, *, prepared_followup: str | None = None,
+) -> State:
     """Validate routing locally and fail closed on explicit policy conflicts."""
     original = state["original_question"]
     company = turn.scoped_company
@@ -430,8 +434,9 @@ def validate_resolve_scope(state: State, turn: Turn, decision: ResolveScopeDecis
             or decision.action == "refuse" and (allowed or clarification)):
         raise invalid_model("resolve_scope", "inconsistent routing fields")
 
-    local_health = any(has_restricted_health(text) for text in (original, resolved, allowed))
-    local_financials = any(has_restricted_financials(text, company) for text in (original, resolved, allowed))
+    checked_queries = (original, resolved, allowed, prepared_followup or "")
+    local_health = any(has_restricted_health(text) for text in checked_queries)
+    local_financials = any(has_restricted_financials(text, company) for text in checked_queries)
     health = decision.restricted_health or local_health
     financials = decision.restricted_financials or local_financials
     has_flags = health or financials or decision.outside_scope
@@ -494,25 +499,50 @@ def validate_resolve_scope(state: State, turn: Turn, decision: ResolveScopeDecis
 
         # No scope filtering or reference resolution is needed for a standalone
         # request. Retain the actual user question instead of a model paraphrase.
-        if not state.get("history"):
+        if prepared_followup:
+            # Only a permitted, unflagged retrieve decision can use this user-
+            # supplied context. A role choice never overrides a refusal.
+            allowed = prepared_followup
+            scoped = scoped.model_copy(update={"in_scope_question": allowed})
+            resolved = prepared_followup
+            turn.resolution_reason = "availability_role_selected"
+        elif not state.get("history"):
             allowed = original.strip()
             scoped = scoped.model_copy(update={"in_scope_question": allowed})
             resolved = ""
             turn.resolution_reason = "original_question_preserved"
 
     turn.resolution = "resolved" if resolved else "verbatim"
+    # A static corpus cannot establish live status. Only stop an unflagged,
+    # narrowly recognized single ask if BOTH original and permitted query agree.
+    # Mixed or rewritten-away user requests must remain eligible for assessment.
+    reason = static_evidence_limit(original) if not has_flags else None
+    if reason and static_evidence_limit(allowed) == reason:
+        turn.assessment_metrics = {
+            "assessment_outcome": "insufficient_evidence",
+            "assessment_status": "skipped_static_source_limit",
+            "assessment_reason": reason,
+        }
+        return {"scope": scoped, "question": allowed, "query": allowed,
+                "static_evidence_limit": reason}
     return {"scope": scoped, "question": allowed, "query": allowed}
 
 
 def resolve_scope(state: State, turn: Turn) -> State:
     """Call 1 of the bounded graph; consume prepared history only here."""
-    decision = turn.ask("resolve_scope", prompts.RESOLVE_SCOPE, ResolveScopeDecision, {
+    prepared_followup = cookr_availability_followup(
+        state["question"], state["history"], company_name=turn.scoped_company,
+    )
+    data = {
         **scope_context(turn),
         "question": state["question"],
         "history": [message.model_dump() for message in state["history"]],
         "history_omitted": state["history_omitted"],
-    })
-    return validate_resolve_scope(state, turn, decision)
+    }
+    if prepared_followup:
+        data["prepared_followup_question"] = prepared_followup
+    decision = turn.ask("resolve_scope", prompts.RESOLVE_SCOPE, ResolveScopeDecision, data)
+    return validate_resolve_scope(state, turn, decision, prepared_followup=prepared_followup)
 
 
 def after_resolve_scope(state: State) -> str:
@@ -523,6 +553,7 @@ def after_resolve_scope(state: State) -> str:
         and state.get("query") == scope.in_scope_question
         and state.get("question") == scope.in_scope_question
         and not state.get("clarification")
+        and not state.get("static_evidence_limit")
     ) else "finish"
 
 
@@ -994,6 +1025,8 @@ def finish(state, turn):
             "The selected document does not provide enough verified information to answer this request."
             if turn.uploaded_document else ABSTAIN
         )
+        if turn.execution.bounded:
+            presentation.message = static_limit_message(state.get("static_evidence_limit", "")) or presentation.message
     else:
         outcome = state["assessment"].outcome
         claims = state["draft"].claims

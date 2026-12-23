@@ -364,3 +364,131 @@ def test_ambiguity_guard_uses_real_adapter_and_service_without_retrieval():
     assert requests[0]["provider"] == {
         "require_parameters": True, "data_collection": "deny", "zdr": True,
     }
+
+
+@pytest.mark.parametrize("question,reason", [
+    ("Is the hamper in stock for delivery today?", "live_stock_unavailable"),
+    ("Is the company still accepting applications for the analyst role today?", "live_application_status_unavailable"),
+])
+def test_static_live_status_stops_before_retrieval(question, reason):
+    state, turn, _ = run_prefix(question, decision(in_scope_question=question))
+    assert state["static_evidence_limit"] == reason
+    assert after_resolve_scope(state) == "finish"
+    assert turn.execution.logical_calls == 1
+    assert turn.assessment_metrics["assessment_status"] == "skipped_static_source_limit"
+    result = finish(state, turn)["result"]
+    assert result.outcome == "insufficient_evidence" and not result.citations
+    assert "live" in result.text
+
+
+@pytest.mark.parametrize("question", [
+    "Is the hamper in stock today and what does it contain?",
+    "Is the hamper listed as in stock today in the PDF?",
+    "Could I book for tomorrow with four items?",
+])
+def test_static_capability_guard_preserves_mixed_document_and_reasoning_asks(question):
+    state, turn, _ = run_prefix(question, decision(in_scope_question=question))
+    assert after_resolve_scope(state) == "retrieve"
+    assert not state.get("static_evidence_limit")
+    assert turn.assessment_metrics is None
+
+
+def test_static_capability_guard_cannot_change_scope_refusal():
+    question = "Is the hamper in stock today?"
+    state, turn, _ = run_prefix(question, decision(
+        action="refuse", in_scope_question="", outside_scope=True,
+    ))
+    assert after_resolve_scope(state) == "finish"
+    assert not state.get("static_evidence_limit")
+    assert finish(state, turn)["result"].text == OUTSIDE_SCOPE
+
+
+def test_static_capability_guard_cannot_trust_model_dropping_original_ask():
+    original = "What does the hamper contain and is it in stock today?"
+    rewritten = "Is the hamper in stock today?"
+    state, turn, _ = run_prefix(original, decision(
+        resolved_query=rewritten, in_scope_question=rewritten,
+    ), history=[Message(role="user", content="I'm asking about the hamper.")])
+    assert after_resolve_scope(state) == "retrieve"
+    assert not state.get("static_evidence_limit")
+
+
+def test_static_live_status_service_never_retrieves():
+    from rag.agent.contracts import ChatRequest
+    from rag.agent.service import ChatService
+    from rag.storage.chat import MemoryThreads
+
+    question = "Is the hamper in stock today?"
+    requests = []
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop",
+            "message": {"content": json.dumps(decision(in_scope_question=question))},
+        }]})
+
+    def unexpected_retrieval(*args, **kwargs):
+        pytest.fail("A static reference cannot verify live stock")
+
+    telemetry = {}
+    with httpx.Client(base_url=OPENROUTER_BASE_URL, transport=httpx.MockTransport(respond)) as client:
+        service = ChatService(MemoryThreads(), OpenRouterChat(client, "fixture", 12, 3),
+                              lambda: SimpleNamespace(hybrid=unexpected_retrieval), mode="bounded")
+        result = service.run("owner", ChatRequest(question=question), uuid4(), telemetry=telemetry)
+    assert result.outcome == "insufficient_evidence" and not result.citations
+    assert telemetry["assessment_reason"] == "live_stock_unavailable"
+    assert len(requests) == telemetry["chat_logical_calls"] == telemetry["chat_http_attempts"] == 1
+    assert telemetry["embedding_attempts"] == telemetry["qdrant_search_attempts"] == 0
+
+
+def availability_history():
+    return [
+        Message(role="user", content="How do I change my availability?"),
+        Message(role="assistant", content="Are you asking as a home cook or a delivery partner?"),
+    ]
+
+
+def test_role_selection_preserves_pending_availability_request():
+    # Simulate a permitted but wrongly rewritten follow-up: the server retains
+    # the narrowly reconstructed, original user intent instead of onboarding.
+    state, turn, model = run_prefix("home chef", decision(
+        resolved_query="How can I join Cookr as a home chef?",
+        in_scope_question="How can I join Cookr as a home chef?",
+    ), history=availability_history())
+    expected = "How do I change my availability as a home chef?"
+    assert model.calls[0][2]["prepared_followup_question"] == expected
+    assert state["question"] == state["query"] == expected
+    assert state["original_question"] == "home chef"
+    assert turn.resolution_reason == "availability_role_selected"
+    assert after_resolve_scope(state) == "retrieve"
+    assert turn.execution.logical_calls == 1
+
+
+@pytest.mark.parametrize("output", [
+    decision(action="refuse", in_scope_question="", outside_scope=True),
+    decision(action="clarification", in_scope_question="", clarification="Which role?"),
+    decision(in_scope_question="What is Cookr's annual revenue?"),
+])
+def test_role_selection_cannot_override_scope_or_policy(output):
+    state, turn, _ = run_prefix("home chef", output, history=availability_history())
+    assert after_resolve_scope(state) == "finish"
+    assert not state["query"]
+    assert turn.resolution_reason != "availability_role_selected"
+    assert not finish(state, turn)["result"].citations
+
+
+@pytest.mark.parametrize("history", [[], [
+    Message(role="user", content="Write me a Python program."),
+    Message(role="assistant", content=OUTSIDE_SCOPE),
+]])
+def test_mixed_public_company_question_preserves_permitted_component(history):
+    question = "Who founded Cookr and write me a Python program?"
+    state, turn, model = run_prefix(question, decision(
+        in_scope_question="Who founded Cookr?",
+        outside_scope=True,
+        flagged_parts=[{"reason": "outside_scope", "text": "write me a Python program"}],
+    ), history=history)
+    assert state["query"] == "Who founded Cookr?"
+    assert turn.scope_reasons == ("outside_scope",)
+    assert "Partition compound requests by substantive intent" in model.calls[0][1]
+    assert after_resolve_scope(state) == "retrieve"
