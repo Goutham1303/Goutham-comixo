@@ -146,3 +146,10 @@ class Verification(StrictModel):
     supported: list[bool]
     covered: list[bool]
     missing_parts_are_requests: bool
+
+
+class BoundedVerification(Verification):
+    """Independent verdict for the permitted question, not just the draft."""
+
+    question_covered: bool
+    policy_compliant: bool

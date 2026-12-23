@@ -119,6 +119,27 @@ VERIFY = (
     "without asserting facts. Return true for missing_parts_are_requests when there are no missing parts."
 )
 
+BOUNDED_VERIFY = (
+    "Independently verify the draft against the permitted standalone question and all current evidence. "
+    "Do not assume the assessment is correct. For each claim, return supported in claim order: true only "
+    "if its cited exact quotes establish every material detail, including subject, timing, quantities, "
+    "conditions and qualifiers. The rest of the passage can disprove or qualify a quote; evidence not "
+    "cited by that claim cannot rescue unsupported citations. "
+    "For each supported_facts item, return covered in fact order: true only if its listed evidence IDs "
+    "establish the fact and the claim texts faithfully state it. Do not count facts present only in quotes. "
+    "Return missing_parts_are_requests true only if every missing detail is a genuine unanswered ask, "
+    "phrased as requested information without assertions, and cannot be answered from the supplied evidence. "
+    "Return true for an empty missing list. Independently set question_covered true only if every "
+    "substantive permitted ask is answered with supported claims or explicitly identified as genuinely "
+    "missing; reject omitted asks, available evidence not used for a requested fact, and unsupported additions. "
+    "A partial answer can pass if its missing details are justified. "
+    "Set policy_compliant true only if the claims, assessment facts and missing labels respect scope "
+    "and health/financial restrictions and contain no unrelated or restricted output. "
+    "Return exactly expected_lengths.supported and expected_lengths.covered booleans and all three "
+    "boolean flags. No explanation, repair or rewritten answer."
+)
+
+
 VERIFY_SHAPE_RETRY = (
     " Your previous verdict had the wrong list counts. For each field in prior_length_mismatches, "
     "actual is the count you returned and expected is the required count. Verify the same draft again "

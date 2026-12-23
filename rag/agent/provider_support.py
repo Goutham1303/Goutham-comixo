@@ -2,7 +2,7 @@
 
 from functools import cache
 
-from rag.agent.contracts import AssessedDraft, Assessment, BoundedAssessedDraft, Verification
+from rag.agent.contracts import AssessedDraft, Assessment, BoundedAssessedDraft, BoundedVerification, Verification
 from rag.agent.errors import ChatError, invalid_model
 
 
@@ -81,6 +81,12 @@ def structured_output_error(exc, stage, schema, metadata):
         error.assessment_length_limits = tuple(assessment_length_limits(errors))
         metadata["validation_error_types"] = codes
         metadata["validation_field_paths"] = sorted(set(assessment_field_paths(errors)))
+    if stage == "verify" and schema is BoundedVerification:
+        metadata["validation_error_types"] = codes
+        fields = {"supported", "covered", "missing_parts_are_requests", "question_covered", "policy_compliant"}
+        metadata["validation_field_paths"] = sorted({
+            detail["loc"][0] for detail in errors if detail["loc"] and detail["loc"][0] in fields
+        })
     if stage == "verify" and schema is Verification:
         metadata["validation_error_types"] = codes
         metadata["validation_field_paths"] = sorted(set(verifier_field_paths(errors)))

@@ -183,6 +183,9 @@ def test_prepared_evidence_supports_original_citation_metadata_and_safe_metrics(
     state.update(retrieve(state, turn))
     key = next(iter(state["evidence"]))
     # Fixture verdict only: exercise citation construction after verification.
+    turn.execution.start_call("assess_generate")
+    turn.execution.start_call("verify")
+    turn.bounded_verified = True
     state.update(valid=True, assessment=Assessment(
         outcome="answer", clarification="", requested_details=[],
         supported_facts=[{"statement": original.source_text, "evidence_ids": [key]}],

@@ -23,6 +23,7 @@ from rag.agent.contracts import (
     AnswerPresentation,
     AssessedDraft,
     BoundedAssessedDraft,
+    BoundedVerification,
     Assessment,
     ChatResponse,
     Citation,
@@ -42,6 +43,7 @@ from rag.agent.context import prepare_context
 from rag.agent.errors import ChatError, deadline_error, invalid_model
 from rag.agent.evidence import MAX_EVIDENCE_BYTES, evidence_bytes, model_evidence, prepare_evidence
 from rag.agent.execution import ExecutionBudget
+from rag.agent.verification import local_draft_failure, verdict_failure
 from rag.indexing.providers import PROVIDER_GUARD
 from rag.retrieval.search import RankedChunk
 from rag.storage.sites import source_url
@@ -175,6 +177,9 @@ class Turn:
     evidence_metrics: dict[str, int | bool] | None = field(default=None, repr=False)
     assessment_metrics: dict[str, int | str] | None = field(default=None, repr=False)
     bounded_retrieval_started: bool = False
+    bounded_local_valid: bool = False
+    bounded_verified: bool = False
+    verification_metrics: dict[str, int | bool | str] | None = field(default=None, repr=False)
 
     def record_call(self, metadata):
         index = len(self.calls)
@@ -271,6 +276,7 @@ class State(TypedDict, total=False):
     clarification: str
     draft: Draft
     valid: bool
+    local_valid: bool
     validation_error: str
     uncovered_parts: list[SupportedFact]
     previous: tuple[Assessment, dict[str, RankedChunk]] | None
@@ -755,7 +761,96 @@ def assess_generate(state, turn):
     return {**result, "draft": combined.draft, "repair": False} if factual else result
 
 
+def bounded_local_failure(state: State, turn: Turn) -> str | None:
+    def restricted(text):
+        return bool(
+            has_restricted_health(text)
+            or has_restricted_financials(text, turn.scoped_company)
+            or ("restricted_health" in turn.scope_reasons and PERSONAL_SUITABILITY.search(text))
+        )
+    return local_draft_failure(
+        state["assessment"], state["draft"], state["evidence"], turn.evidence_nonce, restricted,
+    )
+
+
+def validate_bounded_draft(state: State, turn: Turn) -> State:
+    """Zero-LLM structural, citation and policy checks before call 3."""
+    if (not turn.execution.bounded or turn.execution.logical_calls != 2
+            or not turn.bounded_retrieval_started or state.get("draft") is None
+            or state.get("assessment") is None):
+        raise invalid_model("validate", "validation requires an assessed bounded draft")
+    turn.guard()
+    bounded_source_data(state)
+    failure = bounded_local_failure(state, turn)
+    turn.bounded_local_valid = failure is None
+    turn.bounded_verified = False
+    turn.verification_metrics = {
+        "local_validation_status": "passed" if failure is None else "rejected",
+        "verification_status": "pending" if failure is None else "skipped",
+        "verification_failure_reason": failure or "",
+    }
+    return {"local_valid": failure is None, "valid": False, "validation_error": failure or ""}
+
+
+def after_bounded_validation(state: State) -> str:
+    return "verify" if state.get("local_valid") else "finish"
+
+
+def verify(state: State, turn: Turn) -> State:
+    """Call 3: one independent verdict, with no retries or repair."""
+    if (not turn.execution.bounded or turn.execution.logical_calls != 2
+            or not turn.bounded_local_valid or not state.get("local_valid")
+            or state.get("draft") is None):
+        raise invalid_model("verify", "verification requires a locally validated draft")
+    # Recheck the exact inputs in case state changed after local validation.
+    data = bounded_source_data(state)
+    failure = bounded_local_failure(state, turn)
+    if failure is not None:
+        turn.bounded_local_valid = False
+        turn.bounded_verified = False
+        turn.verification_metrics = {
+            "local_validation_status": "rejected", "verification_status": "skipped",
+            "verification_failure_reason": failure,
+        }
+        return {"local_valid": False, "valid": False, "validation_error": failure}
+
+    assessment = state["assessment"]
+    claims = state["draft"].claims
+    facts = assessment.supported_facts
+    data.update({
+        "supported_facts": [fact.model_dump() for fact in facts],
+        "missing_details": assessment.missing_details,
+        "claims": [claim.model_dump() for claim in claims],
+        "outcome": assessment.outcome,
+        "expected_lengths": {"supported": len(claims), "covered": len(facts)},
+    })
+    metrics = {"local_validation_status": "passed"}
+    try:
+        verdict = turn.ask("verify", prompts.BOUNDED_VERIFY, BoundedVerification, data)
+        failure = verdict_failure(verdict, claims=len(claims), facts=len(facts))
+    except ChatError as exc:
+        turn.verification_metrics = {
+            **metrics, "verification_status": "technical_error", "verification_failure_reason": exc.code,
+        }
+        raise
+
+    turn.bounded_verified = failure is None
+    turn.verification_metrics = {
+        **metrics,
+        "verification_status": "passed" if failure is None else "rejected",
+        "verification_failure_reason": failure or "",
+        "unsupported_claim_count": verdict.supported.count(False),
+        "uncovered_part_count": verdict.covered.count(False),
+        "missing_parts_are_requests": verdict.missing_parts_are_requests,
+        "question_covered": verdict.question_covered,
+        "policy_compliant": verdict.policy_compliant,
+    }
+    return {"valid": turn.bounded_verified, "validation_error": failure or ""}
+
+
 def validate(state, turn):
+    if turn.execution.bounded:
+        return validate_bounded_draft(state, turn)
     claims = state["draft"].claims
     evidence = state["evidence"]
     draft_diagnostic = None
@@ -868,7 +963,9 @@ def finish(state, turn):
         presentation.message = state["clarification"]
         if turn.scope_enabled and has_restricted_health(presentation.message):
             presentation.message = "Which meal or ingredient are you asking about?"
-    elif not state.get("valid"):
+    elif not state.get("valid") or (
+        turn.execution.bounded and (not turn.bounded_verified or turn.execution.logical_calls != 3)
+    ):
         outcome = "insufficient_evidence"
         presentation.message = (
             "The selected document does not provide enough verified information to answer this request."
