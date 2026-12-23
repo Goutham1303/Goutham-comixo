@@ -146,6 +146,8 @@ class ChatService:
             metadata.update(turn.context_metrics)
         if turn.evidence_metrics is not None:
             metadata.update(turn.evidence_metrics)
+        if turn.assessment_metrics is not None:
+            metadata.update(turn.assessment_metrics)
         if telemetry is not None:
             telemetry.update(metadata)
         if self.tracer is None:

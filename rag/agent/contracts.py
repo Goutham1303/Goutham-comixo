@@ -131,6 +131,16 @@ class AssessedDraft(StrictModel):
     draft: Draft | None
 
 
+class BoundedAssessedDraft(StrictModel):
+    """Compact wire response for call 2; independently list facts and claims."""
+
+    outcome: Outcome
+    supported_facts: list[SupportedFact] = Field(max_length=8)
+    missing_details: list[ShortText] = Field(max_length=8)
+    claims: list[Claim] = Field(max_length=8)
+    clarification: str = Field(max_length=300)
+
+
 class Verification(StrictModel):
     # The graph checks exact lengths against the current draft and assessment.
     supported: list[bool]

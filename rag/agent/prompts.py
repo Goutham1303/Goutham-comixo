@@ -75,6 +75,28 @@ ASSESS_GENERATE = (
     " For clarification or insufficient evidence, return null for draft."
 )
 
+BOUNDED_ASSESS_GENERATE = (
+    "Assess every substantive ask in the standalone permitted question using only the current evidence; "
+    "use requested headings/pages as citation requirements, not as separate substantive asks. "
+    "First identify independent supported_facts with exact current evidence IDs, including useful "
+    "facts when a related detail is missing. Then write claims that cover every supported fact. "
+    "Keep facts under 220 characters; make claims concise and atomic, with no markdown or citation markers. "
+    "For each claim provide one or more exact contiguous quotes from the cited source_text that "
+    "establish all material details, including order, dates, quantities, subject, conditions and qualifiers. "
+    "Do not invent a value, use topical quotes as proof, or infer entitlement/activation from an advertised benefit. "
+    "Report missing_details only for genuine unanswered parts (short requested-information labels, "
+    "not assertions, duplicates or formatting instructions). An amount absent from the source is missing "
+    "when the amount is asked for; an explicit absence can answer whether it is stated. "
+    "If asked what to confirm, list the specific missing details once. "
+    "Return one compact JSON object: answer requires supported_facts and claims with no missing_details; "
+    "partial_answer requires supported_facts, claims and missing_details; insufficient_evidence has no "
+    "supported_facts or claims; clarification has only one focused neutral question in clarification and empty lists. "
+    "Leave clarification empty for other outcomes. Do not guess ambiguous references. "
+    "Use only as many facts, claims, and quotes as necessary, but never omit an independent supported ask "
+    "to save tokens. Never present unsupported or restricted content as an answer."
+)
+
+
 REPAIR_COVERAGE = (
     " Repair the coverage failure in prior_draft using uncovered_parts. Keep the verified claims and "
     "their citations. Add each uncovered fact using one of its current evidence IDs and an exact quote "

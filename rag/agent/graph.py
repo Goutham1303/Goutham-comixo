@@ -16,11 +16,13 @@ from langsmith import tracing_context
 
 from evals.validate import normalize_whitespace
 from rag.agent import prompts
+from rag.agent.assessment import unpack_bounded_assessment
 from rag.agent.contracts import (
     EVIDENCE_LIMIT,
     HISTORY_LIMIT,
     AnswerPresentation,
     AssessedDraft,
+    BoundedAssessedDraft,
     Assessment,
     ChatResponse,
     Citation,
@@ -171,6 +173,7 @@ class Turn:
     execution: ExecutionBudget = field(default_factory=ExecutionBudget)
     context_metrics: dict[str, int | bool] | None = field(default=None, repr=False)
     evidence_metrics: dict[str, int | bool] | None = field(default=None, repr=False)
+    assessment_metrics: dict[str, int | str] | None = field(default=None, repr=False)
     bounded_retrieval_started: bool = False
 
     def record_call(self, metadata):
@@ -395,6 +398,16 @@ def record_scope(turn, decision, original, classifier_kept_ask, *, allowed_query
 SAFE_CLARIFICATION = "Which product, service or document detail are you asking about?"
 
 
+def safe_bounded_clarification(text: str, turn: Turn) -> str:
+    safe = question_text(text)
+    if (has_restricted_health(safe) or has_restricted_financials(safe, turn.scoped_company)
+            or MEDICAL_CONDITION.search(safe) or PERSONAL_SUITABILITY.search(safe)
+            or re.search(r"\b(?:diagnos\w*|medications?|symptoms?|medical history|health conditions?)\b", safe, re.I)
+            or "restricted_health" in turn.scope_reasons or "restricted_financials" in turn.scope_reasons):
+        return SAFE_CLARIFICATION
+    return safe
+
+
 def validate_resolve_scope(state: State, turn: Turn, decision: ResolveScopeDecision) -> State:
     """Validate routing locally and fail closed on explicit policy conflicts."""
     original = state["original_question"]
@@ -451,11 +464,7 @@ def validate_resolve_scope(state: State, turn: Turn, decision: ResolveScopeDecis
         if has_flags:
             turn.resolution = "restricted"
             return {"scope": scoped, "question": "", "query": ""}
-        safe = question_text(clarification)
-        if (has_restricted_health(safe) or has_restricted_financials(safe, company)
-                or MEDICAL_CONDITION.search(safe) or PERSONAL_SUITABILITY.search(safe)
-                or re.search(r"\b(?:diagnos\w*|medications?|symptoms?|medical history|health conditions?)\b", safe, re.I)):
-            safe = SAFE_CLARIFICATION
+        safe = safe_bounded_clarification(clarification, turn)
         turn.resolution = "clarification"
         # Scope must be absent so finish() returns clarification, not refusal.
         return {"question": "", "query": "", "clarification": safe}
@@ -699,7 +708,45 @@ def generate(state, turn):
     }
 
 
+def bounded_assess_generate(state: State, turn: Turn) -> State:
+    """Call 2: compact assessment and draft, never published before verification."""
+    if (not turn.execution.bounded or turn.execution.logical_calls != 1
+            or not turn.bounded_retrieval_started):
+        raise invalid_model("assess_generate", "assessment requires completed bounded retrieval")
+    data = bounded_source_data(state)
+    response = turn.ask("assess_generate", prompts.BOUNDED_ASSESS_GENERATE, BoundedAssessedDraft, data)
+    assessment, draft = unpack_bounded_assessment(response)
+    result = check_assessment(assessment, state["evidence"], stage="assess_generate")
+    if draft is not None and any(
+        source.evidence_id not in state["evidence"]
+        for claim in draft.claims for source in claim.sources
+    ):
+        raise invalid_model("assess_generate", "draft lacks a current evidence ID")
+    if assessment.outcome == "clarification":
+        result["clarification"] = safe_bounded_clarification(assessment.clarification, turn)
+
+    turn.assessment_metrics = {
+        "assessment_outcome": assessment.outcome,
+        "assessment_supported_facts": len(assessment.supported_facts),
+        "assessment_missing_details": len(assessment.missing_details),
+        "assessment_claims": len(draft.claims) if draft else 0,
+        "assessment_source_quotes": sum(len(claim.sources) for claim in draft.claims) if draft else 0,
+    }
+    # Explicitly reset validity. A model-produced draft is never a verified answer.
+    return {**result, **({"draft": draft} if draft is not None else {}), "repair": False, "valid": False}
+
+
+def after_bounded_assess_generate(state: State) -> str:
+    assessment = state.get("assessment")
+    return "validate" if (
+        assessment is not None and assessment.outcome in {"answer", "partial_answer"}
+        and state.get("draft") is not None
+    ) else "finish"
+
+
 def assess_generate(state, turn):
+    if turn.execution.bounded:
+        return bounded_assess_generate(state, turn)
     combined = turn.ask("assess_generate", prompts.ASSESS_GENERATE, AssessedDraft, source_data(state))
     result = check_assessment(combined.assessment, state["evidence"], stage="assess_generate")
     factual = result["assessment"].outcome in {"answer", "partial_answer"}

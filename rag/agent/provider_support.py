@@ -2,7 +2,7 @@
 
 from functools import cache
 
-from rag.agent.contracts import AssessedDraft, Assessment, Verification
+from rag.agent.contracts import AssessedDraft, Assessment, BoundedAssessedDraft, Verification
 from rag.agent.errors import ChatError, invalid_model
 
 
@@ -84,6 +84,13 @@ def structured_output_error(exc, stage, schema, metadata):
     if stage == "verify" and schema is Verification:
         metadata["validation_error_types"] = codes
         metadata["validation_field_paths"] = sorted(set(verifier_field_paths(errors)))
+    if stage == "assess_generate" and schema is BoundedAssessedDraft:
+        metadata["validation_error_types"] = codes
+        # Only known top-level field names; never export model-supplied extra keys.
+        fields = {"outcome", "supported_facts", "missing_details", "claims", "clarification"}
+        metadata["validation_field_paths"] = sorted({
+            detail["loc"][0] for detail in errors if detail["loc"] and detail["loc"][0] in fields
+        })
     if stage == "assess_generate" and schema is AssessedDraft:
         metadata["validation_error_types"] = codes
         assessment_errors = [
