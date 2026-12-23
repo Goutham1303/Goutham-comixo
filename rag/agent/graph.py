@@ -43,6 +43,7 @@ from rag.agent.context import prepare_context
 from rag.agent.errors import ChatError, deadline_error, invalid_model
 from rag.agent.evidence import MAX_EVIDENCE_BYTES, evidence_bytes, model_evidence, prepare_evidence
 from rag.agent.execution import ExecutionBudget
+from rag.agent.resolution import cookr_clarification_hint
 from rag.agent.verification import local_draft_failure, verdict_failure
 from rag.indexing.providers import PROVIDER_GUARD
 from rag.retrieval.search import RankedChunk
@@ -160,6 +161,7 @@ class Turn:
     timings: dict[str, list[float]] = field(default_factory=dict)
     calls: list[dict] = field(default_factory=list)
     resolution: str | None = None
+    resolution_reason: str | None = None
     evidence_nonce: str = field(default_factory=lambda: uuid4().hex[:12])
     local_diagnostic: dict | None = field(default=None, repr=False)
 
@@ -480,6 +482,23 @@ def validate_resolve_scope(state: State, turn: Turn, decision: ResolveScopeDecis
             raise invalid_model("resolve_scope", "no policy decision")
         turn.resolution = "restricted"
         return {"scope": scoped, "question": "", "query": ""}
+
+    # Scope and local restrictions take precedence. A narrow, company-owned
+    # ambiguity safeguard may only stop a permitted retrieval, never enable one.
+    if not has_flags:
+        hint = cookr_clarification_hint(original, state.get("history", ()), company_name=company)
+        if hint is not None:
+            turn.resolution = "clarification"
+            turn.resolution_reason = hint.reason
+            return {"question": "", "query": "", "clarification": safe_bounded_clarification(hint.question, turn)}
+
+        # No scope filtering or reference resolution is needed for a standalone
+        # request. Retain the actual user question instead of a model paraphrase.
+        if not state.get("history"):
+            allowed = original.strip()
+            scoped = scoped.model_copy(update={"in_scope_question": allowed})
+            resolved = ""
+            turn.resolution_reason = "original_question_preserved"
 
     turn.resolution = "resolved" if resolved else "verbatim"
     return {"scope": scoped, "question": allowed, "query": allowed}

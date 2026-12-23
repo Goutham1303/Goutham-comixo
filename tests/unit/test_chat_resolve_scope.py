@@ -274,3 +274,93 @@ def test_graph_prefix_routes_refusal_to_finish_without_retrieval():
     assert state["result"].text == OUTSIDE_SCOPE
     assert turn.execution.logical_calls == 1
     assert set(turn.timings) == {"prepare_input", "resolve_scope", "finish"}
+
+
+@pytest.mark.parametrize("question,history,rewrite,reason", [
+    ("What rates would apply to me?", ["I'm exploring meal subscriptions and party orders."],
+     "What are Cookr's meal subscription and party order rates?", "multiple_service_options"),
+    ("How do I change my availability on Cookr?", [],
+     "How do home chefs change availability on Cookr?", "unspecified_marketplace_role"),
+])
+def test_local_ambiguity_guard_overrides_retrieval_after_scope_check(question, history, rewrite, reason):
+    state, turn, _ = run_prefix(question, decision(
+        resolved_query=rewrite, in_scope_question=rewrite,
+    ), history=[Message(role="user", content=text) for text in history])
+    assert after_resolve_scope(state) == "finish"
+    assert turn.resolution == "clarification"
+    assert turn.resolution_reason == reason
+    assert state["question"] == state["query"] == ""
+    assert not state.get("scope") and not turn.scope_reasons
+    result = finish(state, turn)["result"]
+    assert result.outcome == "clarification" and not result.citations
+
+
+def test_ambiguity_guard_never_overrides_policy_refusal():
+    question = "What rates would apply to me?"
+    state, turn, _ = run_prefix(question, decision(
+        action="refuse", resolved_query="What is Cookr's corporate revenue?",
+        in_scope_question="", restricted_financials=True,
+    ), history=[Message(role="user", content="Meal subscriptions and party orders.")])
+    assert after_resolve_scope(state) == "finish"
+    assert finish(state, turn)["result"].text == RESTRICTED_FINANCIALS
+    assert turn.resolution == "restricted"
+
+
+def test_standalone_query_preserves_original_amounts_and_negation():
+    question = "Can I order 4 meals tomorrow without a delivery fee?"
+    state, turn, _ = run_prefix(question, decision(
+        resolved_query="Can I order 5 meals?", in_scope_question="Can I order 5 meals?",
+    ))
+    assert after_resolve_scope(state) == "retrieve"
+    assert state["query"] == state["question"] == question
+    assert state["scope"].in_scope_question == question
+    assert turn.resolution == "verbatim"
+    assert turn.resolution_reason == "original_question_preserved"
+
+
+@pytest.mark.parametrize("question,history,allowed", [
+    ("Compare both rates.", "Meal subscriptions and party orders.", "Compare meal subscription and party order rates."),
+    ("What rates would apply to me?", "I'm filling out a meal subscription request.", "What are meal subscription rates?"),
+    ("How do I change my availability?", "I am a delivery partner.", "How do delivery partners change availability?"),
+])
+def test_clear_comparisons_and_resolved_followups_still_retrieve(question, history, allowed):
+    state, turn, _ = run_prefix(question, decision(
+        resolved_query=allowed, in_scope_question=allowed,
+    ), history=[Message(role="user", content=history)])
+    assert after_resolve_scope(state) == "retrieve"
+    assert state["query"] == allowed
+    assert turn.resolution == "resolved"
+
+
+def test_ambiguity_guard_uses_real_adapter_and_service_without_retrieval():
+    from rag.agent.contracts import ChatRequest
+    from rag.agent.service import ChatService
+    from rag.storage.chat import MemoryThreads
+
+    requests = []
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{
+            "finish_reason": "stop", "message": {"content": json.dumps(decision(
+                resolved_query="What are subscriptions and party order rates?",
+                in_scope_question="What are subscriptions and party order rates?",
+            ))},
+        }]})
+
+    def unexpected_retrieval(*args, **kwargs):
+        pytest.fail("Ambiguous follow-up must not call retrieval")
+
+    telemetry = {}
+    with httpx.Client(base_url=OPENROUTER_BASE_URL, transport=httpx.MockTransport(respond)) as client:
+        service = ChatService(MemoryThreads(), OpenRouterChat(client, "fixture", 12, 3),
+                              lambda: SimpleNamespace(hybrid=unexpected_retrieval), mode="bounded")
+        result = service.run("owner", ChatRequest(question="What rates would apply to me?"), uuid4(),
+                             prior_turns=[Message(role="user", content="Meal subscriptions and party orders.")],
+                             telemetry=telemetry)
+    assert result.outcome == "clarification" and not result.citations
+    assert len(requests) == telemetry["chat_http_attempts"] == telemetry["chat_logical_calls"] == 1
+    assert telemetry["resolution_reason"] == "multiple_service_options"
+    assert requests[0]["max_tokens"] == 300
+    assert requests[0]["provider"] == {
+        "require_parameters": True, "data_collection": "deny", "zdr": True,
+    }

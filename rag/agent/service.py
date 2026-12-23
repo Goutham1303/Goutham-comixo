@@ -146,6 +146,8 @@ class ChatService:
             "chat_logical_calls": turn.execution.logical_calls,
             "chat_http_attempts": turn.execution.http_attempts,
         }
+        if turn.execution.bounded and turn.resolution_reason is not None:
+            metadata["resolution_reason"] = turn.resolution_reason
         if turn.context_metrics is not None:
             metadata.update(turn.context_metrics)
         if turn.evidence_metrics is not None:

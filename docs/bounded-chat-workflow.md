@@ -64,3 +64,29 @@ a provider response rejected by the local schema. The Dec 23 checkpoint
 did not include enough metadata to establish the exact failure cause.
 Validate with new checkpoint paths; old candidate fingerprints cannot be
 resumed against changed source.
+
+## Phase 8.2: ambiguity and original intent
+
+Resolve+Scope now explicitly decides whether an entity or role is ambiguous
+before rewriting. A specific request, explicit comparison, or unique
+follow-up should continue to retrieval; an unspecified choice should ask
+one focused question. Clear questions whose evidence is unavailable remain
+retrieval candidates. Scope and local restriction checks stay authoritative.
+
+A narrow Cookr-only local safeguard recognizes generic pricing follow-ups
+after the latest user turn mentions both subscriptions and party/catering
+orders, and bare questions about changing one's own availability without
+a known user role. It returns fixed neutral clarification text only after
+a permitted retrieve decision; it does not grant scope, use assistant
+history as authority, or apply this vocabulary to other companies or
+anonymous document uploads. Explicit choices, comparisons, and specific
+questions are left to model classification. This is not a general
+semantic ambiguity detector; new sites rely on the general prompt unless
+separately configured and evaluated.
+
+Unflagged standalone questions without retained history preserve the original
+normalized question instead of the model's paraphrase; mixed requests still
+use the classified permitted portion. Bounded private telemetry reports
+resolution_reason for a local ambiguity override or standalone preservation.
+No new chat completion, embedding, or Qdrant call is added. The original
+provider controls and 300-token classifier limit are unchanged.
