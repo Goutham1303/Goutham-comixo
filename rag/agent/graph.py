@@ -35,6 +35,7 @@ from rag.agent.contracts import (
     SupportedFact,
     Verification,
 )
+from rag.agent.context import prepare_context
 from rag.agent.errors import ChatError, deadline_error, invalid_model
 from rag.agent.execution import ExecutionBudget
 from rag.indexing.providers import PROVIDER_GUARD
@@ -166,6 +167,7 @@ class Turn:
     scope_reasons: tuple[ScopeReason, ...] = ()
     flagged_parts: tuple[FlaggedPart, ...] = ()
     execution: ExecutionBudget = field(default_factory=ExecutionBudget)
+    context_metrics: dict[str, int | bool] | None = field(default=None, repr=False)
 
     def record_call(self, metadata):
         index = len(self.calls)
@@ -248,7 +250,9 @@ class Turn:
 
 class State(TypedDict, total=False):
     question: str
+    original_question: str
     history: list[Message]
+    history_omitted: bool
     query: str
     rewritten: bool
     repair: bool
@@ -272,6 +276,18 @@ def question_text(value):
     if value.count("?") != 1 or not value.endswith("?") or not 5 <= len(value) <= 300:
         raise invalid_model()
     return value
+
+
+def prepare_input(state: State, turn: Turn) -> State:
+    """Entry node for the future bounded graph, not the legacy route."""
+    prepared = prepare_context(state["question"], state["history"])
+    turn.context_metrics = prepared.metrics()
+    return {
+        "original_question": prepared.original_question,
+        "question": prepared.question,
+        "history": list(prepared.history),
+        "history_omitted": prepared.history_omitted,
+    }
 
 
 def resolve(state, turn):

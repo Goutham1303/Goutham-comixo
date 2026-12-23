@@ -142,6 +142,8 @@ class ChatService:
             "chat_logical_calls": turn.execution.logical_calls,
             "chat_http_attempts": turn.execution.http_attempts,
         }
+        if turn.context_metrics is not None:
+            metadata.update(turn.context_metrics)
         if telemetry is not None:
             telemetry.update(metadata)
         if self.tracer is None:
