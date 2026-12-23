@@ -14,6 +14,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from evals.validate import MANIFEST_PATH
 from rag.agent.errors import ChatError, deadline_error
+from rag.agent.execution import ExecutionBudget
 from rag.agent.graph import Turn, answer
 from rag.agent.openrouter_chat import openrouter_chat
 from rag.agent.provider_support import service_provider_error
@@ -21,6 +22,7 @@ from rag.agent.settings import (
     chat_settings,
     langfuse_settings,
     settings_values,
+    workflow_mode,
 )
 from rag.indexing.inputs import ENV_PATH, INPUT_ROOT, IndexingError, load_index_input
 from rag.indexing.providers import (
@@ -110,7 +112,8 @@ class TimedObservations:
 
 class ChatService:
     def __init__(self, threads, model, retriever_factory, *, deadline: float = 30, recursion_limit=16,
-                 collection=None, tracer=None, embedding_model=None, uploads=None, site_index=None, trace_content=False, enforce_scope=False, timed_traces=False):
+                 collection=None, tracer=None, embedding_model=None, uploads=None, site_index=None, trace_content=False, enforce_scope=False, timed_traces=False,
+                 mode="legacy"):
         self.threads, self.model, self.retriever_factory = threads, model, retriever_factory
         self.deadline, self.recursion_limit = deadline, recursion_limit
         self.collection, self.tracer, self.embedding_model = collection, tracer, embedding_model
@@ -119,6 +122,7 @@ class ChatService:
         self.trace_content = trace_content
         self.enforce_scope = enforce_scope
         self.timed_traces = timed_traces
+        self.workflow_mode = workflow_mode(mode)
 
     def record(self, turn, result, error, telemetry):
         embedding_attempts = sum(getattr(turn.retriever, "gemini_attempts", {}).values())
@@ -267,6 +271,7 @@ class ChatService:
                 turn = Turn(self.model, factory(), request_id, thread.id, deadline,
                             local_diagnostic=local_diagnostic, enforce_scope=self.enforce_scope,
                             company_name=company_name, on_stage=on_stage,
+                            execution=ExecutionBudget(bounded=self.workflow_mode == "bounded"),
                             debug_calls={} if self.trace_content and self.tracer is not None else None)
                 if self.timed_traces and self.tracer is not None:
                     turn.trace_observations = TimedObservations(
@@ -319,10 +324,10 @@ class ChatService:
 
 
 @contextmanager
-def live_service(*, persistent=True, threads=None, pinned=True):
+def live_service(*, persistent=True, threads=None, pinned=True, mode=None):
     suppress_provider_logs()
     values = settings_values()
-    chat = chat_settings(values, persistent=persistent)
+    chat = chat_settings(values, persistent=persistent, mode=mode)
     search = load_search_settings(ENV_PATH, live=True, require_voyage=False)
     index = replace(search.index, timeout=chat.provider_timeout, retries=chat.retries)
     search = replace(search, index=index)
@@ -368,5 +373,6 @@ def live_service(*, persistent=True, threads=None, pinned=True):
             site_index=None if pinned else UploadIndex(qdrant, gemini, search, collection=SITE_COLLECTION),
             enforce_scope=True,
             timed_traces=True,
+            mode=chat.workflow_mode,
             trace_content=(values.get("TRACE_CONTENT") or "").strip().lower() == "true",
         )

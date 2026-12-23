@@ -12,8 +12,7 @@ from rag.agent.contracts import Assessment, BoundedAssessedDraft, BoundedVerific
 from rag.agent.errors import ChatError
 from rag.agent.execution import ExecutionBudget
 from rag.agent.graph import (
-    State, Turn, after_bounded_assess_generate, after_bounded_retrieve,
-    after_bounded_validation, after_resolve_scope, assess_generate, finish, measured,
+    Turn, answer, after_bounded_validation, assess_generate, finish,
     prepare_input, resolve_scope, retrieve, validate, verify,
 )
 from rag.agent.openrouter_chat import OPENROUTER_BASE_URL, OpenRouterChat
@@ -268,21 +267,9 @@ def test_real_adapter_verification_is_one_attempt_at_300_tokens(failure):
     (verdict_output(question_covered=False), "insufficient_evidence", 3),
 ])
 def test_complete_bounded_test_graph_has_no_loop(verdict, expected, calls):
-    from langgraph.graph import END, START, StateGraph
     model = Model(verdict)
     turn = Turn(model, retrieval(), uuid4(), uuid4(), monotonic() + 30,
                 execution=ExecutionBudget(bounded=True))
-    graph = StateGraph(State, context_schema=Turn)
-    for node in (prepare_input, resolve_scope, retrieve, assess_generate, validate, verify, finish):
-        graph.add_node(node.__name__, measured(node))
-    graph.add_edge(START, "prepare_input")
-    graph.add_edge("prepare_input", "resolve_scope")
-    graph.add_conditional_edges("resolve_scope", after_resolve_scope, ["retrieve", "finish"])
-    graph.add_conditional_edges("retrieve", after_bounded_retrieve, ["assess_generate", "finish"])
-    graph.add_conditional_edges("assess_generate", after_bounded_assess_generate, ["validate", "finish"])
-    graph.add_conditional_edges("validate", after_bounded_validation, ["verify", "finish"])
-    graph.add_edge("verify", "finish")
-    graph.add_edge("finish", END)
-    state = graph.compile().invoke({"question": QUESTION, "history": []}, context=turn)
-    assert state["result"].outcome == expected
+    result = answer(QUESTION, [], turn, 16)
+    assert result.outcome == expected
     assert turn.execution.logical_calls == len(model.calls) == calls

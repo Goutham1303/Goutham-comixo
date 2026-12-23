@@ -49,9 +49,17 @@ class ChatSettings:
     recursion_limit: int
     retries: int
     dsn: str | None = field(repr=False)
+    workflow_mode: str = "bounded"
 
 
-def chat_settings(values, *, persistent):
+def workflow_mode(value):
+    """Only trusted startup configuration may select the workflow."""
+    if value not in ("legacy", "bounded"):
+        raise config_error("CHAT_WORKFLOW_MODE must be bounded or legacy.")
+    return value
+
+
+def chat_settings(values, *, persistent, mode=None):
     provider = (values.get("CHAT_PROVIDER") or "openrouter").strip().lower()
     if provider != "openrouter":
         raise config_error("Chat now uses OpenRouter. Remove CHAT_PROVIDER or set it to openrouter.")
@@ -70,8 +78,9 @@ def chat_settings(values, *, persistent):
             raise ValueError
     except (ValueError, TypeError):
         raise config_error("Chat deadline, provider timeout, recursion limit or retry settings are out of range.") from None
+    selected = workflow_mode(mode if mode is not None else values.get("CHAT_WORKFLOW_MODE", "bounded"))
     return ChatSettings(model, api_key, min(timeout, deadline), deadline, recursion, retries,
-                        direct_database(values) if persistent else None)
+                        direct_database(values) if persistent else None, selected)
 
 
 def langfuse_settings(values):

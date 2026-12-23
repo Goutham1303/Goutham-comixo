@@ -293,7 +293,7 @@ def question_text(value):
 
 
 def prepare_input(state: State, turn: Turn) -> State:
-    """Entry node for the future bounded graph, not the legacy route."""
+    """Entry node for the bounded graph, not the legacy route."""
     prepared = prepare_context(state["question"], state["history"])
     turn.context_metrics = prepared.metrics()
     return {
@@ -1101,13 +1101,32 @@ def build_graph():
     return graph.compile()
 
 
+def build_bounded_graph():
+    """Acyclic production candidate: no rewrite, repair or retry edges."""
+    graph = StateGraph(State, context_schema=Turn)
+    for node in (prepare_input, resolve_scope, retrieve, assess_generate, validate, verify, finish):
+        graph.add_node(node.__name__, measured(node))
+    graph.add_edge(START, "prepare_input")
+    graph.add_edge("prepare_input", "resolve_scope")
+    graph.add_conditional_edges("resolve_scope", after_resolve_scope, ["retrieve", "finish"])
+    graph.add_conditional_edges("retrieve", after_bounded_retrieve, ["assess_generate", "finish"])
+    graph.add_conditional_edges("assess_generate", after_bounded_assess_generate, ["validate", "finish"])
+    graph.add_conditional_edges("validate", after_bounded_validation, ["verify", "finish"])
+    graph.add_edge("verify", "finish")
+    graph.add_edge("finish", END)
+    return graph.compile()
+
+
 GRAPH = build_graph()
+BOUNDED_GRAPH = build_bounded_graph()
 
 
 def answer(question, history, turn, recursion_limit, *, combined_answer=False, skip_partial_rewrite=False):
+    bounded = turn.execution.bounded
     with tracing_context(enabled=False):
-        return GRAPH.invoke(
-            {"question": question, "history": history[-HISTORY_LIMIT:], "combined_answer": combined_answer,
-             "skip_partial_rewrite": skip_partial_rewrite},
+        return (BOUNDED_GRAPH if bounded else GRAPH).invoke(
+            {"question": question, "history": history if bounded else history[-HISTORY_LIMIT:],
+             "combined_answer": False if bounded else combined_answer,
+             "skip_partial_rewrite": False if bounded else skip_partial_rewrite},
             config={"recursion_limit": recursion_limit}, context=turn,
         )["result"]

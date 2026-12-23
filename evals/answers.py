@@ -15,8 +15,12 @@ from pydantic import Field
 
 from evals.benchmark import benchmark_lock, write_json
 from evals.retrieval_scoring import EvidenceMapper, latency
+from evals.serving_metrics import serving_metrics
 from evals.validate import GOLDEN_PATH, MANIFEST_PATH, case_errors, read_manifest
 from rag.agent.contracts import ChatRequest, ChatResponse, Message, StrictModel
+from rag.agent.context import MAX_HISTORY_BYTES
+from rag.agent.evidence import MAX_EVIDENCE_BYTES, MAX_FUSED_CANDIDATES
+from rag.agent.execution import STAGE_OUTPUT_LIMITS
 from rag.agent.errors import ChatError, invalid_model
 from rag.agent.graph import Turn
 from rag.agent.service import live_service
@@ -133,6 +137,7 @@ def summarize(records, selected):
         attempts["embedding"] += workflow.get("embedding_attempts", 0)
         attempts["qdrant_search"] += workflow.get("qdrant_search_attempts", 0)
     return {
+        "serving_chat": serving_metrics(records),
         "selected_cases": selected, "attempted_cases": len(records), "completed_cases": len(completed),
         "completion": fraction(len(completed), selected),
         "unattempted": selected - len(records),
@@ -171,19 +176,27 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def candidate():
+def candidate(mode=None):
     values = settings_values()
-    chat = chat_settings(values, persistent=False)
+    chat = chat_settings(values, persistent=False, mode=mode)
     search = load_search_settings(ENV_PATH, live=False, require_voyage=False)
     plan = load_index_input(INPUT_ROOT, MANIFEST_PATH, search.index.contract)
     sources = sorted((ROOT / "rag").rglob("*.py")) + sorted((ROOT / "evals").glob("*.py"))
     revision = subprocess.run(["git", "rev-parse", "HEAD"], check=False, cwd=ROOT, capture_output=True, text=True)
-    return {"provider": "openrouter", "generation": chat.model, "grading": chat.model,
+    bounded = chat.workflow_mode == "bounded"
+    return {"workflow_mode": chat.workflow_mode,
+            "chat_max_calls": 3 if bounded else None,
+            "chat_max_retries": 0 if bounded else chat.retries,
+            "stage_output_limits": STAGE_OUTPUT_LIMITS if bounded else {"default": 2500},
+            "history_byte_limit": MAX_HISTORY_BYTES if bounded else None,
+            "evidence_byte_limit": MAX_EVIDENCE_BYTES if bounded else None,
+            "candidate_limit": MAX_FUSED_CANDIDATES if bounded else None,
+            "provider": "openrouter", "generation": chat.model, "grading": chat.model,
             "deadline_seconds": chat.deadline, "provider_timeout_seconds": chat.provider_timeout,
             "max_retries": chat.retries, "recursion_limit": chat.recursion_limit,
             "fusion": "dbsf", "dense_prefetch": search.dense_k, "sparse_prefetch": search.sparse_k,
-            "fused_candidates": search.fused_k, "evidence_limit": 5, "max_rewrites": 1,
-            "max_repairs": 1, "history_messages": 8, "rerank": False, **plan.describe(),
+            "fused_candidates": search.fused_k, "evidence_limit": 5, "max_rewrites": 0 if bounded else 1,
+            "max_repairs": 0 if bounded else 1, "history_messages": 8, "rerank": False, **plan.describe(),
             "git_revision": revision.stdout.strip() if not revision.returncode else None,
             "lock_sha256": digest((ROOT / "uv.lock").read_bytes()),
             "source_sha256": digest(json.dumps([(p.relative_to(ROOT).as_posix(), digest(p.read_bytes()))
@@ -266,6 +279,8 @@ def main():
     group.add_argument("--case-id")
     parser.add_argument("--split", choices=["dev", "held_out"], default="dev")
     parser.add_argument("--release-contract", type=Path)
+    parser.add_argument("--workflow", choices=["bounded", "legacy"],
+                        help="Select the server-side workflow for this evaluation only.")
     parser.add_argument("--batch-size", type=int, default=5)
     parser.add_argument("--no-judge", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -274,7 +289,7 @@ def main():
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")
     try:
-        config = candidate()
+        config = candidate(args.workflow)
         data = GOLDEN_PATH.read_bytes()
         if args.split == "held_out":
             agreement = json.loads(args.release_contract.read_text()) if args.release_contract else {}
@@ -310,8 +325,10 @@ def main():
                 return 0
             token = PAUSE_ON_THROTTLE.set(True)
             try:
-                with live_service(persistent=False, threads=MemoryThreads()) as service:
-                    if (service.model.model, service.collection) != (config["generation"], config["collection"]):
+                with live_service(persistent=False, threads=MemoryThreads(), mode=config["workflow_mode"]) as service:
+                    if (service.model.model, service.collection, service.workflow_mode) != (
+                        config["generation"], config["collection"], config["workflow_mode"]
+                    ):
                         raise IndexingError("Live service differs from the selected candidate.")
                     chunks = service.retriever_factory().chunks
                     mapper = EvidenceMapper(chunks.values())
