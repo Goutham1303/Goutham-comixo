@@ -36,6 +36,7 @@ from rag.agent.contracts import (
     Verification,
 )
 from rag.agent.errors import ChatError, deadline_error, invalid_model
+from rag.agent.execution import ExecutionBudget
 from rag.indexing.providers import PROVIDER_GUARD
 from rag.retrieval.search import RankedChunk
 from rag.storage.sites import source_url
@@ -164,6 +165,7 @@ class Turn:
     on_stage: Callable[[str], None] | None = field(default=None, repr=False)
     scope_reasons: tuple[ScopeReason, ...] = ()
     flagged_parts: tuple[FlaggedPart, ...] = ()
+    execution: ExecutionBudget = field(default_factory=ExecutionBudget)
 
     def record_call(self, metadata):
         index = len(self.calls)
@@ -179,6 +181,7 @@ class Turn:
 
     def ask(self, stage, instruction, schema, data):
         self.guard()
+        self.execution.start_call(stage)
         rules = prompts.UPLOAD_RULES if self.uploaded_document else prompts.RULES
         if self.scope_enabled and stage in {
             "assess", "assess_generate", "rewrite", "generate", "verify"

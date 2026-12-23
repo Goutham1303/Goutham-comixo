@@ -24,6 +24,7 @@ class OpenRouterChat:
 
     def ask(self, stage, instruction, schema, data, turn):
         model = self.model
+        output_limit = turn.execution.output_limit(stage)
         contents = json.dumps(data, ensure_ascii=False)
         shape = provider_schema(schema)
         fingerprint = hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
@@ -36,6 +37,7 @@ class OpenRouterChat:
         }
         metadata = {
             "stage": stage, "model": model, "attempts": 0, "usage": {}, "diagnostic": diagnostic,
+            "max_output_tokens": output_limit,
         }
         call_index = len(turn.calls)
         turn.record_call(metadata)
@@ -46,7 +48,7 @@ class OpenRouterChat:
                 {"role": "system", "content": instruction},
                 {"role": "user", "content": contents},
             ],
-            "max_tokens": 2500,
+            "max_tokens": output_limit,
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {"name": schema.__name__, "schema": shape, "strict": True},
@@ -61,6 +63,8 @@ class OpenRouterChat:
 
         def request():
             timeout = min(self.timeout, turn.guard())
+            # Reserve immediately before dispatch, including failed HTTP attempts.
+            turn.execution.start_attempt(stage)
             number = len(attempts) + 1
             attempt = {"attempt": number, "timeout_ms": int(timeout * 1000)}
             attempts.append(attempt)
@@ -106,13 +110,17 @@ class OpenRouterChat:
                 raise
             finally:
                 elapsed = (monotonic() - started) * 1000
+                attempt["elapsed_ms"] = round(elapsed, 3)
+                attempt["status"] = status
                 print(
                     f"[OpenRouter timing] {stage} / {model} / attempt {number} / {elapsed:.0f} ms / {status}",
                     flush=True,
                 )
 
         try:
-            return provider_call(f"OpenRouter {stage} ({model})", request, self.retries)
+            return provider_call(
+                f"OpenRouter {stage} ({model})", request, turn.execution.transport_retries(self.retries),
+            )
         except ProviderError as exc:
             error = service_provider_error(exc)
             error.provider_diagnostic = diagnostic

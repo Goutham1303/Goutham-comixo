@@ -138,6 +138,9 @@ class ChatService:
             ),
             "cited_chunk_ids": [citation.chunk_id for citation in result.citations] if result else [],
             "model_calls": turn.calls,
+            "chat_execution_mode": "bounded" if turn.execution.bounded else "legacy",
+            "chat_logical_calls": turn.execution.logical_calls,
+            "chat_http_attempts": turn.execution.http_attempts,
         }
         if telemetry is not None:
             telemetry.update(metadata)
@@ -176,6 +179,8 @@ class ChatService:
                         ).end()
                 for index, call in enumerate(turn.calls):
                     call_meta = {"attempts": call["attempts"], "retries": max(0, call["attempts"] - 1)}
+                    if turn.execution.bounded and "max_output_tokens" in call:
+                        call_meta["max_output_tokens"] = call["max_output_tokens"]
                     if call["stage"] in {"assess", "assess_generate", "verify"}:
                         for key in ("validation_error_types", "validation_field_paths"):
                             if key in call:
