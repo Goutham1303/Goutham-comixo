@@ -28,6 +28,7 @@ from rag.agent.contracts import (
     Message,
     PresentedClaim,
     Resolution,
+    ResolveScopeDecision,
     Rewrite,
     FlaggedPart,
     ScopeDecision,
@@ -184,7 +185,8 @@ class Turn:
     def ask(self, stage, instruction, schema, data):
         self.guard()
         self.execution.start_call(stage)
-        rules = prompts.UPLOAD_RULES if self.uploaded_document else prompts.RULES
+        rules = (prompts.REFERENCE_RULES if self.execution.bounded
+                 else prompts.UPLOAD_RULES if self.uploaded_document else prompts.RULES)
         if self.scope_enabled and stage in {
             "assess", "assess_generate", "rewrite", "generate", "verify"
         }:
@@ -216,7 +218,7 @@ class Turn:
 
     @property
     def scope_enabled(self):
-        return self.enforce_scope or self.uploaded_document
+        return self.execution.bounded or self.enforce_scope or self.uploaded_document
 
     @property
     def scoped_company(self):
@@ -311,11 +313,8 @@ def resolve(state, turn):
     return {"query": query}
 
 
-def scope(state, turn):
-    if not turn.scope_enabled:
-        return {}
-    company = turn.scoped_company
-    data = {"company_name": company, "question": state["question"], "resolved_query": state["query"]}
+def scope_context(turn):
+    data = {"company_name": turn.scoped_company}
     if turn.uploaded_document:
         rows = getattr(turn.retriever, "chunks", {}).values()
         first_row = next(iter(rows), {})
@@ -326,6 +325,15 @@ def scope(state, turn):
             "filename": first_row.get("source_filename"),
             "headings": list(headings)[:12],
         }
+    return data
+
+
+def scope(state, turn):
+    if not turn.scope_enabled:
+        return {}
+    company = turn.scoped_company
+    data = {"company_name": company, "question": state["question"], "resolved_query": state["query"]}
+    data.update(scope_context(turn))
     decision = turn.ask("scope", prompts.SCOPE, ScopeDecision, data)
     question = decision.in_scope_question.strip()
     classifier_kept_ask = bool(question)
@@ -352,6 +360,12 @@ def scope(state, turn):
         decision.outside_scope or decision.restricted_financials or decision.restricted_health
     ):
         raise invalid_model("scope", "no policy decision")
+    record_scope(turn, decision, state["question"], classifier_kept_ask)
+    return {"scope": decision, "question": question, "query": question}
+
+
+def record_scope(turn, decision, original, classifier_kept_ask, *, allowed_query=""):
+    """Keep only deduplicated exact excerpts from the original user question."""
     turn.scope_reasons = tuple(
         reason
         for reason, flagged in (
@@ -361,19 +375,118 @@ def scope(state, turn):
         )
         if flagged
     )
-    original = state["question"].strip()
+    original = original.strip()
     seen = set()
     parts = []
     for part in decision.flagged_parts:
         key = (part.reason, part.text)
         if part.reason not in turn.scope_reasons or part.text not in original or key in seen:
             continue
-        if classifier_kept_ask and part.text == original:
+        if classifier_kept_ask and (part.text == original or (allowed_query and part.text in allowed_query)):
             continue
         parts.append(part)
         seen.add(key)
     turn.flagged_parts = tuple(parts)
-    return {"scope": decision, "question": question, "query": question}
+
+
+SAFE_CLARIFICATION = "Which product, service or document detail are you asking about?"
+
+
+def validate_resolve_scope(state: State, turn: Turn, decision: ResolveScopeDecision) -> State:
+    """Validate routing locally and fail closed on explicit policy conflicts."""
+    original = state["original_question"]
+    company = turn.scoped_company
+    resolved = decision.resolved_query.strip()
+    allowed = decision.in_scope_question.strip()
+    clarification = decision.clarification.strip()
+
+    # Structural contradictions are technical failures, not evidence outcomes.
+    if (decision.action == "retrieve" and (not allowed or clarification)
+            or decision.action == "clarification" and (allowed or not clarification)
+            or decision.action == "refuse" and (allowed or clarification)):
+        raise invalid_model("resolve_scope", "inconsistent routing fields")
+
+    local_health = any(has_restricted_health(text) for text in (original, resolved, allowed))
+    local_financials = any(has_restricted_financials(text, company) for text in (original, resolved, allowed))
+    health = decision.restricted_health or local_health
+    financials = decision.restricted_financials or local_financials
+    has_flags = health or financials or decision.outside_scope
+    # When the classifier missed a restriction, do not trust its rewritten ask.
+    # A flagged decision must not pass the full request or a known flagged
+    # excerpt through as the permitted retrieval query.
+    unsafe_allowed = (
+        has_restricted_health(allowed)
+        or has_restricted_financials(allowed, company)
+        or (health and PERSONAL_SUITABILITY.search(allowed))
+        or (local_health and not decision.restricted_health)
+        or (local_financials and not decision.restricted_financials)
+        or (has_flags and allowed and allowed in (original.strip(), resolved))
+        or any(
+            part.text in original and part.text in allowed and (
+                (part.reason == "restricted_health" and health)
+                or (part.reason == "restricted_financials" and financials)
+                or (part.reason == "outside_scope" and decision.outside_scope)
+            )
+            for part in decision.flagged_parts
+        )
+    )
+    if unsafe_allowed:
+        allowed = ""
+
+    scoped = ScopeDecision(
+        in_scope_question=allowed,
+        outside_scope=decision.outside_scope,
+        restricted_health=health,
+        restricted_financials=financials,
+        flagged_parts=decision.flagged_parts,
+    )
+    record_scope(turn, scoped, original, bool(decision.in_scope_question), allowed_query=allowed)
+
+    if decision.action == "clarification":
+        # If there is a restricted ask, do not echo it or solicit more sensitive
+        # details. The fixed notice in finish() is the only public response.
+        if has_flags:
+            turn.resolution = "restricted"
+            return {"scope": scoped, "question": "", "query": ""}
+        safe = question_text(clarification)
+        if (has_restricted_health(safe) or has_restricted_financials(safe, company)
+                or MEDICAL_CONDITION.search(safe) or PERSONAL_SUITABILITY.search(safe)
+                or re.search(r"\b(?:diagnos\w*|medications?|symptoms?|medical history|health conditions?)\b", safe, re.I)):
+            safe = SAFE_CLARIFICATION
+        turn.resolution = "clarification"
+        # Scope must be absent so finish() returns clarification, not refusal.
+        return {"question": "", "query": "", "clarification": safe}
+
+    if not allowed:
+        if not has_flags:
+            raise invalid_model("resolve_scope", "no policy decision")
+        turn.resolution = "restricted"
+        return {"scope": scoped, "question": "", "query": ""}
+
+    turn.resolution = "resolved" if resolved else "verbatim"
+    return {"scope": scoped, "question": allowed, "query": allowed}
+
+
+def resolve_scope(state: State, turn: Turn) -> State:
+    """Call 1 of the bounded graph; consume prepared history only here."""
+    decision = turn.ask("resolve_scope", prompts.RESOLVE_SCOPE, ResolveScopeDecision, {
+        **scope_context(turn),
+        "question": state["question"],
+        "history": [message.model_dump() for message in state["history"]],
+        "history_omitted": state["history_omitted"],
+    })
+    return validate_resolve_scope(state, turn, decision)
+
+
+def after_resolve_scope(state: State) -> str:
+    """Only validated allowed queries can enter retrieval."""
+    scope = state.get("scope")
+    return "retrieve" if (
+        scope is not None and scope.in_scope_question
+        and state.get("query") == scope.in_scope_question
+        and state.get("question") == scope.in_scope_question
+        and not state.get("clarification")
+    ) else "finish"
 
 
 def retrieve(state, turn):

@@ -78,6 +78,15 @@ class ScopeDecision(StrictModel):
     flagged_parts: list[FlaggedPart] = Field(max_length=16)
 
 
+class ResolveScopeDecision(ScopeDecision):
+    """Single pre-retrieval classification; no evidence or answer content."""
+
+    action: Literal["retrieve", "clarification", "refuse"]
+    # Empty for a standalone request; otherwise resolve all original asks.
+    resolved_query: str = Field(max_length=2000)
+    clarification: str = Field(max_length=300)
+
+
 class Rewrite(StrictModel):
     query: str = Field(max_length=2000)
 
