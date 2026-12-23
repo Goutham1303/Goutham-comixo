@@ -38,6 +38,7 @@ from rag.agent.contracts import (
 )
 from rag.agent.context import prepare_context
 from rag.agent.errors import ChatError, deadline_error, invalid_model
+from rag.agent.evidence import MAX_EVIDENCE_BYTES, evidence_bytes, model_evidence, prepare_evidence
 from rag.agent.execution import ExecutionBudget
 from rag.indexing.providers import PROVIDER_GUARD
 from rag.retrieval.search import RankedChunk
@@ -169,6 +170,8 @@ class Turn:
     flagged_parts: tuple[FlaggedPart, ...] = ()
     execution: ExecutionBudget = field(default_factory=ExecutionBudget)
     context_metrics: dict[str, int | bool] | None = field(default=None, repr=False)
+    evidence_metrics: dict[str, int | bool] | None = field(default=None, repr=False)
+    bounded_retrieval_started: bool = False
 
     def record_call(self, metadata):
         index = len(self.calls)
@@ -489,7 +492,27 @@ def after_resolve_scope(state: State) -> str:
     ) else "finish"
 
 
+def bounded_retrieve(state: State, turn: Turn) -> State:
+    """One hybrid retrieval stage; no rewrite, reranking or LLM calls."""
+    if (not turn.execution.bounded or turn.execution.logical_calls != 1
+            or after_resolve_scope(state) != "retrieve" or turn.bounded_retrieval_started):
+        raise invalid_model("retrieve", "retrieval requires a single validated scope decision")
+    turn.guard()
+    turn.bounded_retrieval_started = True
+    hits = turn.retriever.hybrid(state["query"], fusion="dbsf")
+    settings = getattr(turn.retriever, "settings", None)
+    prepared = prepare_evidence(
+        hits, turn.evidence_nonce, limit=getattr(settings, "final_k", EVIDENCE_LIMIT),
+        doc_id=getattr(turn.retriever, "doc_id", None),
+    )
+    turn.evidence_metrics = prepared.metrics
+    record_retrieval_debug(state, turn, prepared.evidence)
+    return {"evidence": prepared.evidence}
+
+
 def retrieve(state, turn):
+    if turn.execution.bounded:
+        return bounded_retrieve(state, turn)
     previous = state.get("previous")
     if previous and previous[0].outcome == "partial_answer" and turn.partial_answer_reserve:
         try:
@@ -520,13 +543,31 @@ def retrieve(state, turn):
         f"E{index}-{attempt}-{turn.evidence_nonce}": hit
         for index, hit in enumerate(list(unique.values())[:EVIDENCE_LIMIT], 1)
     }
+    record_retrieval_debug(state, turn, evidence)
+    return {"evidence": evidence}
+
+
+def record_retrieval_debug(state, turn, evidence):
     if turn.debug_calls is not None:
         turn.debug_retrievals.append((state["query"], [
             {"evidence_id": key, "chunk_id": hit.chunk_id, "source_filename": hit.source_filename,
              "page": hit.page, "heading_path": hit.heading_path, "source_text": hit.source_text}
             for key, hit in evidence.items()
         ]))
-    return {"evidence": evidence}
+
+
+def after_bounded_retrieve(state: State) -> str:
+    return "assess_generate" if state.get("evidence") else "finish"
+
+
+def bounded_source_data(state: State) -> dict:
+    """The permitted standalone question and whole passages, without duplicate query/history."""
+    evidence = state["evidence"]
+    if (not evidence or len(evidence) > EVIDENCE_LIMIT
+            or evidence_bytes(evidence) > MAX_EVIDENCE_BYTES
+            or after_resolve_scope(state) != "retrieve"):
+        raise invalid_model("assess_generate", "invalid prepared evidence context")
+    return {"question": state["question"], "evidence": model_evidence(evidence)}
 
 
 def source_data(state):
