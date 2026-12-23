@@ -44,7 +44,7 @@ def test_real_service_graph(scenario, expected, calls):
             key = json.loads(body["messages"][1]["content"])["evidence"][0]["id"]
             content = draft_output(key)
             if scenario == "bad_quote":
-                content["claims"][0]["sources"][0]["quote"] = "Not in the document."
+                content["facts"][0]["sources"][0]["quote"] = "Not in the document."
         else:
             assert stage == "BoundedVerification"
             if scenario == "provider_failure":

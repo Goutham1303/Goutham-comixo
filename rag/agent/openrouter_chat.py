@@ -80,8 +80,14 @@ class OpenRouterChat:
                     finish_reason = choice["finish_reason"]
                     content = choice["message"].get("content")
                 except (AttributeError, ValueError, IndexError, KeyError, TypeError):
+                    metadata["structured_failure_kind"] = "invalid_envelope"
                     raise invalid_model(stage, "OpenRouter returned no complete response") from None
 
+                # Whitelist known finish reasons; never export provider-supplied arbitrary text.
+                safe_reason = finish_reason if isinstance(finish_reason, str) and finish_reason in {
+                    "stop", "length", "content_filter", "tool_calls", "function_call", "error",
+                } else "unknown"
+                attempt["finish_reason"] = metadata["finish_reason"] = safe_reason
                 usage = body.get("usage")
                 if isinstance(usage, dict):
                     metadata["usage"] = {
@@ -95,10 +101,18 @@ class OpenRouterChat:
                         "finish_reason": finish_reason, "text": content,
                     })
                 if finish_reason != "stop" or not isinstance(content, str) or not content:
+                    metadata["structured_failure_kind"] = (
+                        "output_limit" if safe_reason == "length" else
+                        "incomplete_response" if safe_reason != "stop" else "empty_content"
+                    )
                     raise invalid_model(stage, "OpenRouter returned no complete response")
                 return schema.model_validate_json(content, strict=True)
             except ValidationError as exc:
                 status = "invalid structured response"
+                metadata["structured_failure_kind"] = (
+                    "invalid_json" if any(e["type"] == "json_invalid" for e in exc.errors(include_input=False))
+                    else "schema_validation"
+                )
                 raise structured_output_error(exc, stage, schema, metadata) from None
             except ChatError:
                 status = "invalid structured response"

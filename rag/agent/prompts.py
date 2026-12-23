@@ -76,25 +76,23 @@ ASSESS_GENERATE = (
 )
 
 BOUNDED_ASSESS_GENERATE = (
-    "Assess every substantive ask in the standalone permitted question using only the current evidence; "
-    "use requested headings/pages as citation requirements, not as separate substantive asks. "
-    "First identify independent supported_facts with exact current evidence IDs, including useful "
-    "facts when a related detail is missing. Then write claims that cover every supported fact. "
-    "Keep facts under 220 characters; make claims concise and atomic, with no markdown or citation markers. "
-    "For each claim provide one or more exact contiguous quotes from the cited source_text that "
-    "establish all material details, including order, dates, quantities, subject, conditions and qualifiers. "
-    "Do not invent a value, use topical quotes as proof, or infer entitlement/activation from an advertised benefit. "
-    "Report missing_details only for genuine unanswered parts (short requested-information labels, "
-    "not assertions, duplicates or formatting instructions). An amount absent from the source is missing "
-    "when the amount is asked for; an explicit absence can answer whether it is stated. "
-    "If asked what to confirm, list the specific missing details once. "
-    "Return one compact JSON object: answer requires supported_facts and claims with no missing_details; "
-    "partial_answer requires supported_facts, claims and missing_details; insufficient_evidence has no "
-    "supported_facts or claims; clarification has only one focused neutral question in clarification and empty lists. "
-    "Leave clarification empty for other outcomes. Do not guess ambiguous references. "
-    "Use only as many facts, claims, and quotes as necessary, but never omit an independent supported ask "
-    "to save tokens. Never present unsupported or restricted content as an answer."
+    "Assess every substantive ask in the permitted standalone question using only current evidence. "
+    "Treat requested headings/pages as citation requirements. List each supported fact once in facts, "
+    "using concise answer-ready text (at most 220 characters) and sources with exact evidence_id and "
+    "the shortest sufficient contiguous quote from source_text. Include every material detail and "
+    "qualifier; split distinct facts if needed. Do not repeat a statement in another field. "
+    "answer_order is a list of unique zero-based indices into facts, in the order they should be "
+    "presented; e.g. [0,1] selects the first two facts. Include all supported requested facts in the answer. "
+    "Do not invent values, use topical quotes as proof, or infer entitlement/activation from advertising. "
+    "Use missing_details only for genuine unanswered asks, as short requested-information labels, "
+    "not assertions or formatting instructions. If asked what to confirm, list the missing details once. "
+    "An absent amount is missing when the amount is asked for; explicit absence can answer whether it is stated. "
+    "Return compact JSON: answer requires nonempty facts and answer_order and empty missing_details; "
+    "partial_answer requires all three nonempty; insufficient_evidence has empty facts and answer_order; "
+    "clarification has one focused neutral question and empty lists. Other outcomes use empty clarification. "
+    "Do not guess ambiguous references or omit supported requests to save tokens. Never present restricted content."
 )
+
 
 
 REPAIR_COVERAGE = (

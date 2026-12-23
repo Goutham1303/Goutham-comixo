@@ -131,13 +131,20 @@ class AssessedDraft(StrictModel):
     draft: Draft | None
 
 
+class GroundedFact(StrictModel):
+    """One concise, answer-ready fact and its exact source quotations."""
+
+    text: ShortText
+    sources: list[Excerpt] = Field(min_length=1, max_length=EVIDENCE_LIMIT)
+
+
 class BoundedAssessedDraft(StrictModel):
-    """Compact wire response for call 2; independently list facts and claims."""
+    """Call 2 fact bank: write each grounded statement once, then select it."""
 
     outcome: Outcome
-    supported_facts: list[SupportedFact] = Field(max_length=8)
+    facts: list[GroundedFact] = Field(max_length=8)
+    answer_order: list[Annotated[int, Field(ge=0)]] = Field(max_length=8)
     missing_details: list[ShortText] = Field(max_length=8)
-    claims: list[Claim] = Field(max_length=8)
     clarification: str = Field(max_length=300)
 
 

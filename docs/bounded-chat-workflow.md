@@ -43,3 +43,24 @@ and performance thresholds.
 
 Voyage reranking, broader public pre-filtering and caching are separate
 launch-plan work and are not enabled by this change.
+
+## Phase 8.1: compact fact bank and diagnostics
+
+Call 2 now returns a single list of answer-ready facts, each with exact
+source quotations, plus zero-based answer-order indices. Internally the
+service expands all facts into the assessment and the selected indices
+into the draft. The verifier still receives all assessed facts and all
+selected evidence; omitted facts are not erased from the coverage check.
+There is no fourth call, repair, or retry. The 600 output-token limit
+remains unchanged.
+
+Private per-call telemetry records allowlisted finish reasons and safe
+failure categories (output_limit, invalid_json, schema_validation,
+invalid_envelope, incomplete_response, empty_content, contract_invariant).
+These fields never include raw completions or unrecognized provider text.
+The public error response contract is unchanged. An output_limit finding
+identifies a length stop, whereas a schema_validation finding identifies
+a provider response rejected by the local schema. The Dec 23 checkpoint
+did not include enough metadata to establish the exact failure cause.
+Validate with new checkpoint paths; old candidate fingerprints cannot be
+resumed against changed source.

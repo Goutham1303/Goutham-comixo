@@ -93,7 +93,7 @@ def structured_output_error(exc, stage, schema, metadata):
     if stage == "assess_generate" and schema is BoundedAssessedDraft:
         metadata["validation_error_types"] = codes
         # Only known top-level field names; never export model-supplied extra keys.
-        fields = {"outcome", "supported_facts", "missing_details", "claims", "clarification"}
+        fields = {"outcome", "facts", "answer_order", "missing_details", "clarification"}
         metadata["validation_field_paths"] = sorted({
             detail["loc"][0] for detail in errors if detail["loc"] and detail["loc"][0] in fields
         })

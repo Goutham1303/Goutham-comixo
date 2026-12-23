@@ -33,9 +33,9 @@ def scope_output():
 def assessed_output(key, **changes):
     return {
         "outcome": "partial_answer",
-        "supported_facts": [{"statement": FACT, "evidence_ids": [key]}],
+        "facts": [{"text": FACT, "sources": [{"evidence_id": key, "quote": FACT}]}],
         "missing_details": ["delivery fee"],
-        "claims": [{"text": FACT, "sources": [{"evidence_id": key, "quote": FACT}]}],
+        "answer_order": [0],
         "clarification": "",
         **changes,
     }
@@ -100,7 +100,7 @@ def test_full_answer_requires_validation_too():
 def test_independent_facts_are_preserved_even_if_draft_omits_one():
     def output(key):
         values = assessed_output(key)
-        values["supported_facts"].append({"statement": "Another supported fact.", "evidence_ids": [key]})
+        values["facts"].append({"text": "Another supported fact.", "sources": [{"evidence_id": key, "quote": FACT}]})
         return values
     state, turn, _ = prefix(output)
     state.update(assess_generate(state, turn))
@@ -111,7 +111,7 @@ def test_independent_facts_are_preserved_even_if_draft_omits_one():
 
 def test_insufficient_evidence_stops_after_call_two():
     state, turn, _ = prefix(lambda key: assessed_output(
-        key, outcome="insufficient_evidence", supported_facts=[], claims=[],
+        key, outcome="insufficient_evidence", facts=[], answer_order=[],
     ))
     state.update(assess_generate(state, turn))
     assert after_bounded_assess_generate(state) == "finish"
@@ -127,7 +127,7 @@ def test_insufficient_evidence_stops_after_call_two():
 ])
 def test_post_retrieval_clarification_is_safe(text, expected):
     state, turn, _ = prefix(lambda key: assessed_output(
-        key, outcome="clarification", supported_facts=[], claims=[],
+        key, outcome="clarification", facts=[], answer_order=[],
         missing_details=[], clarification=text,
     ))
     state.update(assess_generate(state, turn))
@@ -136,14 +136,16 @@ def test_post_retrieval_clarification_is_safe(text, expected):
     assert finish(state, turn)["result"].text == expected
 
 
-@pytest.mark.parametrize("field", ["supported_facts", "claims"])
-def test_stale_evidence_id_is_technical_failure(field):
+@pytest.mark.parametrize("selected", [True, False])
+def test_stale_evidence_id_is_technical_failure(selected):
     def output(key):
         values = assessed_output(key)
-        if field == "supported_facts":
-            values[field][0]["evidence_ids"] = ["E1-other-turn"]
-        else:
-            values[field][0]["sources"][0]["evidence_id"] = "E1-other-turn"
+        if not selected:
+            values["facts"].append({
+                "text": "Another fact.",
+                "sources": [{"evidence_id": key, "quote": FACT}],
+            })
+        values["facts"][0 if selected else 1]["sources"][0]["evidence_id"] = "E1-other-turn"
         return values
     state, turn, model = prefix(output)
     with pytest.raises(ChatError) as caught:
@@ -153,7 +155,7 @@ def test_stale_evidence_id_is_technical_failure(field):
 
 
 def test_contradictory_response_does_not_retry():
-    state, turn, model = prefix(lambda key: assessed_output(key, claims=[]))
+    state, turn, model = prefix(lambda key: assessed_output(key, answer_order=[]))
     with pytest.raises(ChatError) as caught:
         assess_generate(state, turn)
     assert caught.value.code == "invalid_model_response"
@@ -183,7 +185,7 @@ def test_invalid_prerequisites_do_not_consume_call_two(tamper):
     assert turn.execution.logical_calls == len(model.calls) == 1
 
 
-@pytest.mark.parametrize("failure", [None, 503, "truncated"])
+@pytest.mark.parametrize("failure", [None, 503, "truncated", "invalid_json", "invalid_schema", "private_reason", "invalid_order"])
 def test_actual_adapter_uses_600_token_limit_and_never_retries_second_call(failure):
     requests = []
     def respond(request):
@@ -196,9 +198,16 @@ def test_actual_adapter_uses_600_token_limit_and_never_retries_second_call(failu
                 return httpx.Response(503, json={"error": {"message": "PRIVATE_PROVIDER_ERROR"}})
             key = json.loads(body["messages"][1]["content"])["evidence"][0]["id"]
             content = assessed_output(key)
+            if failure == "invalid_schema":
+                content["PRIVATE_UNKNOWN_FIELD"] = "private fixture"
+            if failure == "invalid_order":
+                content["answer_order"] = [5]
+        second = len(requests) == 2
+        reason = ("length" if second and failure == "truncated" else
+                  "PRIVATE_REASON" if second and failure == "private_reason" else "stop")
         return httpx.Response(200, json={"choices": [{
-            "finish_reason": "length" if len(requests) == 2 and failure == "truncated" else "stop",
-            "message": {"content": json.dumps(content)},
+            "finish_reason": reason,
+            "message": {"content": "{" if second and failure == "invalid_json" else json.dumps(content)},
         }]})
     with httpx.Client(base_url=OPENROUTER_BASE_URL, transport=httpx.MockTransport(respond)) as client:
         model = OpenRouterChat(client, "fixture", 12, 3)
@@ -215,6 +224,17 @@ def test_actual_adapter_uses_600_token_limit_and_never_retries_second_call(failu
             with pytest.raises(ChatError):
                 assess_generate(state, turn)
         assert turn.execution.logical_calls == turn.execution.http_attempts == 2
+        expected_kind = {
+            "truncated": "output_limit", "invalid_json": "invalid_json",
+            "invalid_schema": "schema_validation", "private_reason": "incomplete_response",
+            "invalid_order": "contract_invariant",
+        }.get(failure)
+        if expected_kind:
+            assert turn.calls[-1]["structured_failure_kind"] == expected_kind
+            assert turn.calls[-1]["finish_reason"] == (
+                "length" if failure == "truncated" else "unknown" if failure == "private_reason" else "stop"
+            )
+            assert "PRIVATE" not in json.dumps(turn.calls)
     assert [body["max_tokens"] for body in requests] == [300, 600]
     assert requests[1]["response_format"]["json_schema"]["name"] == "BoundedAssessedDraft"
     assert all(body["provider"] == {
@@ -229,10 +249,10 @@ def test_legacy_combined_path_still_uses_original_contract_and_payload():
         key = data["evidence"][0]["id"]
         values = assessed_output(key)
         return schema.model_validate({
-            "assessment": {"outcome": "partial_answer", "supported_facts": values["supported_facts"],
+            "assessment": {"outcome": "partial_answer", "supported_facts": [{"statement": FACT, "evidence_ids": [key]}],
                            "requested_details": [{"detail": "delivery fee", "status": "missing"}],
                            "clarification": ""},
-            "draft": {"claims": values["claims"]},
+            "draft": {"claims": values["facts"]},
         })
     turn = Turn(SimpleNamespace(ask=ask), retrieval(), uuid4(), uuid4(), monotonic() + 30)
     state = {"question": QUESTION, "query": QUESTION}
@@ -245,7 +265,7 @@ def test_legacy_combined_path_still_uses_original_contract_and_payload():
 def test_graph_prefix_stops_after_insufficient_second_call():
     from langgraph.graph import END, START, StateGraph
     model = Model(lambda key: assessed_output(
-        key, outcome="insufficient_evidence", supported_facts=[], claims=[],
+        key, outcome="insufficient_evidence", facts=[], answer_order=[],
     ))
     turn = Turn(model, retrieval(), uuid4(), uuid4(), monotonic() + 30,
                 execution=ExecutionBudget(bounded=True))

@@ -33,8 +33,8 @@ def scope_output(question=QUESTION):
 
 def draft_output(key):
     return {
-        "outcome": "answer", "supported_facts": [{"statement": FACT, "evidence_ids": [key]}],
-        "missing_details": [], "claims": [{"text": FACT, "sources": [{"evidence_id": key, "quote": FACT}]}],
+        "outcome": "answer", "answer_order": [0],
+        "missing_details": [], "facts": [{"text": FACT, "sources": [{"evidence_id": key, "quote": FACT}]}],
         "clarification": "",
     }
 
@@ -273,3 +273,25 @@ def test_complete_bounded_test_graph_has_no_loop(verdict, expected, calls):
     result = answer(QUESTION, [], turn, 16)
     assert result.outcome == expected
     assert turn.execution.logical_calls == len(model.calls) == calls
+
+
+def test_fact_bank_selection_cannot_hide_omitted_fact_from_verifier():
+    def draft(key):
+        value = draft_output(key)
+        value["facts"].append({"text": OTHER, "sources": [
+            {"evidence_id": key.replace("E1-", "E2-", 1), "quote": OTHER},
+        ]})
+        return value
+
+    state, turn, model = prefix(
+        verdict_output(covered=[True, False], question_covered=False), draft,
+        question="On which days is delivery available?",
+    )
+    state.update(validate(state, turn))
+    assert state["local_valid"]
+    state.update(verify(state, turn))
+    data = model.calls[-1][3]
+    assert len(data["supported_facts"]) == 2 and len(data["claims"]) == 1
+    assert data["supported_facts"][1]["statement"] == OTHER
+    assert not state["valid"] and turn.execution.logical_calls == 3
+    assert not finish(state, turn)["result"].citations

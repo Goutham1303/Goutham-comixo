@@ -193,6 +193,10 @@ class ChatService:
                     call_meta = {"attempts": call["attempts"], "retries": max(0, call["attempts"] - 1)}
                     if turn.execution.bounded and "max_output_tokens" in call:
                         call_meta["max_output_tokens"] = call["max_output_tokens"]
+                    if turn.execution.bounded:
+                        for key in ("finish_reason", "structured_failure_kind"):
+                            if key in call:
+                                call_meta[key] = call[key]
                     if call["stage"] in {"assess", "assess_generate", "verify"}:
                         for key in ("validation_error_types", "validation_field_paths"):
                             if key in call:

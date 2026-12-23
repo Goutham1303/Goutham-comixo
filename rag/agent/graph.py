@@ -721,13 +721,17 @@ def bounded_assess_generate(state: State, turn: Turn) -> State:
         raise invalid_model("assess_generate", "assessment requires completed bounded retrieval")
     data = bounded_source_data(state)
     response = turn.ask("assess_generate", prompts.BOUNDED_ASSESS_GENERATE, BoundedAssessedDraft, data)
-    assessment, draft = unpack_bounded_assessment(response)
-    result = check_assessment(assessment, state["evidence"], stage="assess_generate")
-    if draft is not None and any(
-        source.evidence_id not in state["evidence"]
-        for claim in draft.claims for source in claim.sources
-    ):
-        raise invalid_model("assess_generate", "draft lacks a current evidence ID")
+    try:
+        assessment, draft = unpack_bounded_assessment(response)
+        result = check_assessment(assessment, state["evidence"], stage="assess_generate")
+        # All bank citations must belong to this turn, even if not selected.
+        if any(source.evidence_id not in state["evidence"]
+               for fact in response.facts for source in fact.sources):
+            raise invalid_model("assess_generate", "fact lacks a current evidence ID")
+    except ChatError:
+        if turn.calls and turn.calls[-1]["stage"] == "assess_generate":
+            turn.calls[-1]["structured_failure_kind"] = "contract_invariant"
+        raise
     if assessment.outcome == "clarification":
         result["clarification"] = safe_bounded_clarification(assessment.clarification, turn)
 
