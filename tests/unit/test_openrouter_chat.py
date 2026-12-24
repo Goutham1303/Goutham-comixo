@@ -56,6 +56,8 @@ def test_openrouter_request_retries_and_logs_safe_status(model, first_failure, m
         "attempt": 2, "model": model, "finish_reason": "stop", "text": '{"query":"fixture rewrite"}',
     }]
     assert len(requests) == turn.calls[0]["attempts"] == 2
+    assert turn.execution.logical_calls == 1 and turn.execution.http_attempts == 2
+    assert requests[0]["max_tokens"] == 2500
     assert requests[0] == requests[1]
     output = capsys.readouterr().out
     assert f"[OpenRouter timing] rewrite / {model} / attempt 1" in output and first_failure in output
@@ -160,3 +162,52 @@ def test_local_studio_uses_openrouter_without_embedding_credentials(monkeypatch)
         assert adapter.client.is_closed
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("failure", [None, 429, 503, "timeout", "truncated"])
+def test_bounded_adapter_enforces_http_budget_and_privacy(failure):
+    from rag.agent.execution import BOUNDED_STAGES, ExecutionBudget
+
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        if failure == "timeout":
+            raise httpx.ReadTimeout("PRIVATE_PROVIDER_ERROR", request=request)
+        if isinstance(failure, int):
+            return httpx.Response(failure, json={"error": {"message": "PRIVATE_PROVIDER_ERROR"}})
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "length" if failure == "truncated" else "stop",
+                         "message": {"content": '{"query":"fixture"}'}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        })
+
+    with httpx.Client(base_url=OPENROUTER_BASE_URL, transport=httpx.MockTransport(respond)) as client:
+        adapter = OpenRouterChat(client, "google/gemini-3.5-flash-lite", 12, 3)
+        turn = Turn(adapter, None, uuid4(), uuid4(), monotonic() + 30,
+                    execution=ExecutionBudget(bounded=True))
+        # A small fixture schema isolates transport behavior from the future graph schemas.
+        if failure is None:
+            for stage in BOUNDED_STAGES:
+                assert turn.ask(stage, "Fixture", Rewrite, {}).query == "fixture"
+            expected_limits = [300, 600, 300]
+            with pytest.raises(ChatError) as error:
+                turn.ask("verify", "Fixture", Rewrite, {})
+            assert error.value.code == "llm_budget_exhausted"
+            assert all(call["usage"]["total"] == 110 for call in turn.calls)
+        else:
+            with pytest.raises(ChatError):
+                turn.ask("resolve_scope", "Fixture", Rewrite, {})
+            expected_limits = [300]
+            with pytest.raises(ChatError) as error:
+                turn.ask("resolve_scope", "Fixture", Rewrite, {})
+            assert error.value.code == "llm_budget_exhausted"
+
+        assert len(requests) == turn.execution.http_attempts == turn.execution.logical_calls
+        assert [body["max_tokens"] for body in requests] == expected_limits
+        assert all(body["provider"] == {
+            "require_parameters": True, "data_collection": "deny", "zdr": True,
+        } for body in requests)
+        assert all(call["attempts"] == 1 for call in turn.calls)
+        assert all(call["diagnostic"]["attempts"][0]["elapsed_ms"] >= 0 for call in turn.calls)
+        assert "PRIVATE_PROVIDER_ERROR" not in json.dumps(turn.calls)

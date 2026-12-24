@@ -1272,3 +1272,34 @@ def test_scoped_clarification_replaces_restricted_health_claim(stage):
     assert result.outcome == "clarification"
     assert result.text == "Which meal or ingredient are you asking about?"
     assert result.presentation.message == result.text and not result.citations
+
+
+def test_prepare_input_node_is_local_and_exports_only_context_metrics():
+    from rag.agent.execution import ExecutionBudget
+    from rag.agent.graph import Turn, prepare_input
+
+    chat, retrieval, model = service()
+    turn = Turn(model, retrieval, uuid4(), uuid4(), monotonic() + 30,
+                execution=ExecutionBudget(bounded=True))
+    history = [Message(role="user", content="PRIVATE_OLD"),
+               Message(role="assistant", content="🙂" * 1600),
+               Message(role="user", content="PRIVATE_RECENT"),
+               Message(role="assistant", content="PRIVATE_ANSWER")]
+    original = "  What about that?  "
+    state = {"question": original, "history": history}
+    changes = prepare_input(state, turn)
+    assert changes["original_question"] == original
+    assert changes["question"] == original.strip()
+    assert changes["history"] == history[-2:]
+    assert changes["history_omitted"] is True
+    assert state["question"] == original and len(history) == 4
+    assert turn.execution.logical_calls == turn.execution.http_attempts == 0
+    assert not model.stages and not retrieval.queries
+
+    stats = {}
+    chat.record(turn, None, "fixture", stats)
+    assert stats["history_input_messages"] == 4
+    assert stats["history_selected_messages"] == 2
+    assert stats["history_omitted"] is True
+    assert stats["history_selected_bytes"] < stats["history_input_bytes"]
+    assert "PRIVATE_" not in json.dumps(stats)

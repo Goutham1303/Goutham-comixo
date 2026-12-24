@@ -33,6 +33,48 @@ Check evidence against the rendered PDF if extraction is unclear. Cite every spa
 
 Before using the draft as a release benchmark, have a second reviewer check the labels against the pinned PDF. Prioritize `cookr-025` (payout schedules), `cookr-030` (network counts), `cookr-040` (notice periods), `cookr-046` (campaign prices), and `cookr-049` (allergen ambiguity).
 
+## Golden dataset v2 and historical rescoring
+
+The original [golden v1](golden.jsonl) is retained byte-for-byte. The
+lead-approved policy revision in [golden v2](golden-v2.jsonl) changes only
+`cookr-051` in the development split: corporate funding, valuation and
+revenue figures are restricted even when published. Expected outcome is
+`insufficient_evidence`, with no permitted evidence. The other 59 cases,
+including all 12 held-out cases, are unchanged. This is a label correction,
+not a model improvement.
+
+Select the dataset explicitly for new comparisons. V1 remains the CLI
+default for backward compatibility. Dataset bytes are included in the
+checkpoint identity and held-out release contract, so use a fresh
+checkpoint for v2.
+
+```powershell
+& $py -m evals.validate --dataset evals/golden-v2.jsonl
+& $py -m evals.answers --dataset evals/golden-v2.jsonl --workflow bounded --split dev --dry-run
+```
+
+Rescore the saved full development runs without any model, embedding, or
+retrieval calls:
+
+```powershell
+& $py -m evals.rescore `
+    --baseline evals/results/baseline-dec21/full/checkpoint.json `
+    --optimized evals/results/optimized-phase8.6-dec23/full/checkpoint.json `
+    --output evals/results/pr7-review/golden-v2-rescore.json
+```
+
+The rescore utility validates the original dataset hash, approved label
+revision, complete development selections, response outcomes and original
+summary consistency. It writes a separate, non-resumable report with
+checkpoint and dataset hashes and original versus rescored outcome metrics.
+It never rewrites source checkpoints or existing reports. The original
+judge scores, citation mappings, retrieval and serving measurements remain
+historical v1 measurements; they are not re-judged by this tool.
+
+When the candidate is frozen, specify `--dataset evals/golden-v2.jsonl`
+for both its development dry run used to create the release contract and
+the held-out evaluation. Do not run held-out cases during development.
+
 ## Score saved retrieval rankings
 
 After ingestion, map each ranked chunk to the gold spans it covers for the current question. Generate each covered span's ID with `evals.metrics.evidence_id(span)`, which uses the document ID, physical page, and whitespace-normalized excerpt. Use the same corpus manifest for dataset validation and ranking generation. See the [retrieval benchmark guide](../rag/retrieval/README.md).

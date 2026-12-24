@@ -15,8 +15,14 @@ from pydantic import Field
 
 from evals.benchmark import benchmark_lock, write_json
 from evals.retrieval_scoring import EvidenceMapper, latency
+from evals.serving_retrieval import RetrievalCapture, retrieval_summary
+from evals.serving_metrics import serving_metrics
+from evals.outcome_metrics import FACTUAL, fraction, outcome_metrics
 from evals.validate import GOLDEN_PATH, MANIFEST_PATH, case_errors, read_manifest
 from rag.agent.contracts import ChatRequest, ChatResponse, Message, StrictModel
+from rag.agent.context import MAX_HISTORY_BYTES
+from rag.agent.evidence import MAX_EVIDENCE_BYTES, MAX_FUSED_CANDIDATES
+from rag.agent.execution import STAGE_OUTPUT_LIMITS
 from rag.agent.errors import ChatError, invalid_model
 from rag.agent.graph import Turn
 from rag.agent.service import live_service
@@ -27,7 +33,6 @@ from rag.retrieval.search import load_search_settings
 from rag.storage.chat import MemoryThreads
 
 SMOKE_IDS = {"cookr-010", "cookr-024", "cookr-027", "cookr-033", "cookr-059"}
-FACTUAL = {"answer", "partial_answer"}
 OUTPUT = GOLDEN_PATH.parent / "results" / "phase5"
 EVAL_PROMPT = (
     "Score a completed answer after the fact. Compare its material factual statements and omissions "
@@ -67,14 +72,18 @@ def evaluate_case(case, service, chunks, mapper):
     request_id = uuid4()
     stats = {}
     record = {"case_id": case["id"], "expected_outcome": case["expected_outcome"], "follow_up": bool(history)}
+    capture = RetrievalCapture()
     started = perf_counter()
     try:
-        result = service.run("answer-evaluation", request, request_id, prior_turns=history, telemetry=stats)
+        result = service.run("answer-evaluation", request, request_id, prior_turns=history, telemetry=stats,
+                             retrieval_observer=capture.observe)
     except ChatError as exc:
         record["failure"] = diagnostic(exc, stats.get("failed_stage") or "infrastructure")
-        return {**record, "seconds": perf_counter() - started, "workflow": stats}
+        return {**record, "seconds": perf_counter() - started, "workflow": stats,
+                "retrieval": capture.report(case, stats, mapper, completed=False)}
     record.update(seconds=perf_counter() - started, workflow=stats, response=result.model_dump(mode="json"),
                   outcome_match=result.outcome == case["expected_outcome"])
+    record["retrieval"] = capture.report(case, stats, mapper, completed=True)
     citation_checks = local_citations(result.citations, chunks)
     record["citation_checks"] = citation_checks
     record["citation_contract_valid"] = all(citation_checks) and (
@@ -112,16 +121,10 @@ def judge_case(case, record, service, chunks):
     return record
 
 
-def fraction(numerator, denominator):
-    return {"count": numerator, "denominator": denominator, "rate": numerator / denominator if denominator else None}
-
-
-def summarize(records, selected):
+def summarize(records, selected, *, cases=None):
     completed = [record for record in records if "response" in record]
     factual = [record for record in completed if record["response"]["outcome"] in FACTUAL]
     judged = [record["judgment"] for record in factual if "judgment" in record]
-    unsupported = [record for record in completed if record["expected_outcome"] == "insufficient_evidence"]
-    answerable = [record for record in completed if record["expected_outcome"] in FACTUAL]
     attempts, retries, usage = Counter(), Counter(), Counter()
     all_attempts = records + [item for row in records for item in row.get("past_attempts", [])]
     for record in all_attempts:
@@ -133,15 +136,12 @@ def summarize(records, selected):
         attempts["embedding"] += workflow.get("embedding_attempts", 0)
         attempts["qdrant_search"] += workflow.get("qdrant_search_attempts", 0)
     return {
+        "serving_chat": serving_metrics(records),
+        **({"retrieval": retrieval_summary(cases, records)} if cases is not None else {}),
         "selected_cases": selected, "attempted_cases": len(records), "completed_cases": len(completed),
         "completion": fraction(len(completed), selected),
         "unattempted": selected - len(records),
-        "outcome_accuracy_selected": fraction(sum(r["outcome_match"] for r in completed), selected),
-        "follow_up_outcome_accuracy": fraction(sum(r["outcome_match"] for r in completed if r["follow_up"]),
-                                              sum(r["follow_up"] for r in completed)),
-        "outcome_accuracy_completed": fraction(sum(record["outcome_match"] for record in completed), len(completed)),
-        "outcome_accuracy_all_attempted": fraction(sum(record["outcome_match"] for record in completed), len(records)),
-        "outcome_errors": [record["case_id"] for record in completed if not record["outcome_match"]],
+        **outcome_metrics(records, selected),
         "outcomes": dict(Counter(record["response"]["outcome"] for record in completed)),
         "valid_citations": fraction(sum(sum(record["citation_checks"]) for record in completed),
                                     sum(len(record["citation_checks"]) for record in completed)),
@@ -150,10 +150,6 @@ def summarize(records, selected):
         "factual_correctness_judged": fraction(sum(item["correct"] for item in judged), len(judged)),
         "supported_claims_judged": fraction(sum(item["supported_claims"] for item in judged),
                                             sum(item["claims"] for item in judged)),
-        "false_answers_on_unsupported": fraction(sum(record["response"]["outcome"] in FACTUAL for record in unsupported),
-                                                 len(unsupported)),
-        "unnecessary_abstentions": fraction(sum(record["response"]["outcome"] == "insufficient_evidence"
-                                                 for record in answerable), len(answerable)),
         "workflow_failures": {record["case_id"]: record["failure"] for record in records if "failure" in record},
         "judge_failures": {record["case_id"]: record["judge_failure"] for record in records if "judge_failure" in record},
         "latency_success": latency([record["seconds"] for record in completed]),
@@ -171,19 +167,27 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def candidate():
+def candidate(mode=None):
     values = settings_values()
-    chat = chat_settings(values, persistent=False)
+    chat = chat_settings(values, persistent=False, mode=mode)
     search = load_search_settings(ENV_PATH, live=False, require_voyage=False)
     plan = load_index_input(INPUT_ROOT, MANIFEST_PATH, search.index.contract)
     sources = sorted((ROOT / "rag").rglob("*.py")) + sorted((ROOT / "evals").glob("*.py"))
     revision = subprocess.run(["git", "rev-parse", "HEAD"], check=False, cwd=ROOT, capture_output=True, text=True)
-    return {"provider": "openrouter", "generation": chat.model, "grading": chat.model,
+    bounded = chat.workflow_mode == "bounded"
+    return {"workflow_mode": chat.workflow_mode,
+            "chat_max_calls": 3 if bounded else None,
+            "chat_max_retries": 0 if bounded else chat.retries,
+            "stage_output_limits": STAGE_OUTPUT_LIMITS if bounded else {"default": 2500},
+            "history_byte_limit": MAX_HISTORY_BYTES if bounded else None,
+            "evidence_byte_limit": MAX_EVIDENCE_BYTES if bounded else None,
+            "candidate_limit": MAX_FUSED_CANDIDATES if bounded else None,
+            "provider": "openrouter", "generation": chat.model, "grading": chat.model,
             "deadline_seconds": chat.deadline, "provider_timeout_seconds": chat.provider_timeout,
             "max_retries": chat.retries, "recursion_limit": chat.recursion_limit,
             "fusion": "dbsf", "dense_prefetch": search.dense_k, "sparse_prefetch": search.sparse_k,
-            "fused_candidates": search.fused_k, "evidence_limit": 5, "max_rewrites": 1,
-            "max_repairs": 1, "history_messages": 8, "rerank": False, **plan.describe(),
+            "fused_candidates": search.fused_k, "evidence_limit": 5, "max_rewrites": 0 if bounded else 1,
+            "max_repairs": 0 if bounded else 1, "history_messages": 8, "rerank": False, **plan.describe(),
             "git_revision": revision.stdout.strip() if not revision.returncode else None,
             "lock_sha256": digest((ROOT / "uv.lock").read_bytes()),
             "source_sha256": digest(json.dumps([(p.relative_to(ROOT).as_posix(), digest(p.read_bytes()))
@@ -264,8 +268,12 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--smoke", action="store_true")
     group.add_argument("--case-id")
+    parser.add_argument("--dataset", type=Path, default=GOLDEN_PATH,
+                        help="Versioned golden JSONL (default: original v1).")
     parser.add_argument("--split", choices=["dev", "held_out"], default="dev")
     parser.add_argument("--release-contract", type=Path)
+    parser.add_argument("--workflow", choices=["bounded", "legacy"],
+                        help="Select the server-side workflow for this evaluation only.")
     parser.add_argument("--batch-size", type=int, default=5)
     parser.add_argument("--no-judge", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -274,8 +282,8 @@ def main():
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")
     try:
-        config = candidate()
-        data = GOLDEN_PATH.read_bytes()
+        config = candidate(args.workflow)
+        data = args.dataset.read_bytes()
         if args.split == "held_out":
             agreement = json.loads(args.release_contract.read_text()) if args.release_contract else {}
             if (not config["git_revision"] or agreement.get("candidate") != config
@@ -284,7 +292,8 @@ def main():
                 raise IndexingError("Held-out evaluation requires a matching frozen candidate and release contract.")
         cases = selection(data, args.split, args.case_id, args.smoke)
         identity = {"candidate": config, "split": args.split, "golden_sha256": digest(data),
-                    "case_ids": [r["id"] for r in cases], "judge_enabled": not args.no_judge}
+                    "case_ids": [r["id"] for r in cases], "judge_enabled": not args.no_judge,
+                    "retrieval_capture_version": 1}
         if args.split == "held_out":
             identity["release_contract_sha256"] = digest(args.release_contract.read_bytes())
         if args.dry_run:
@@ -296,7 +305,7 @@ def main():
             state = load_checkpoint(path, identity)
 
             def save():
-                state["summary"] = summarize(list(state["cases"].values()), len(cases))
+                state["summary"] = summarize(list(state["cases"].values()), len(cases), cases=cases)
                 write_json(path, state)
 
             save()
@@ -310,8 +319,10 @@ def main():
                 return 0
             token = PAUSE_ON_THROTTLE.set(True)
             try:
-                with live_service(persistent=False, threads=MemoryThreads()) as service:
-                    if (service.model.model, service.collection) != (config["generation"], config["collection"]):
+                with live_service(persistent=False, threads=MemoryThreads(), mode=config["workflow_mode"]) as service:
+                    if (service.model.model, service.collection, service.workflow_mode) != (
+                        config["generation"], config["collection"], config["workflow_mode"]
+                    ):
                         raise IndexingError("Live service differs from the selected candidate.")
                     chunks = service.retriever_factory().chunks
                     mapper = EvidenceMapper(chunks.values())

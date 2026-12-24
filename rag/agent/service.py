@@ -14,6 +14,7 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 
 from evals.validate import MANIFEST_PATH
 from rag.agent.errors import ChatError, deadline_error
+from rag.agent.execution import ExecutionBudget
 from rag.agent.graph import Turn, answer
 from rag.agent.openrouter_chat import openrouter_chat
 from rag.agent.provider_support import service_provider_error
@@ -21,6 +22,7 @@ from rag.agent.settings import (
     chat_settings,
     langfuse_settings,
     settings_values,
+    workflow_mode,
 )
 from rag.indexing.inputs import ENV_PATH, INPUT_ROOT, IndexingError, load_index_input
 from rag.indexing.providers import (
@@ -110,7 +112,8 @@ class TimedObservations:
 
 class ChatService:
     def __init__(self, threads, model, retriever_factory, *, deadline: float = 30, recursion_limit=16,
-                 collection=None, tracer=None, embedding_model=None, uploads=None, site_index=None, trace_content=False, enforce_scope=False, timed_traces=False):
+                 collection=None, tracer=None, embedding_model=None, uploads=None, site_index=None, trace_content=False, enforce_scope=False, timed_traces=False,
+                 mode="legacy"):
         self.threads, self.model, self.retriever_factory = threads, model, retriever_factory
         self.deadline, self.recursion_limit = deadline, recursion_limit
         self.collection, self.tracer, self.embedding_model = collection, tracer, embedding_model
@@ -119,6 +122,7 @@ class ChatService:
         self.trace_content = trace_content
         self.enforce_scope = enforce_scope
         self.timed_traces = timed_traces
+        self.workflow_mode = workflow_mode(mode)
 
     def record(self, turn, result, error, telemetry):
         embedding_attempts = sum(getattr(turn.retriever, "gemini_attempts", {}).values())
@@ -138,7 +142,20 @@ class ChatService:
             ),
             "cited_chunk_ids": [citation.chunk_id for citation in result.citations] if result else [],
             "model_calls": turn.calls,
+            "chat_execution_mode": "bounded" if turn.execution.bounded else "legacy",
+            "chat_logical_calls": turn.execution.logical_calls,
+            "chat_http_attempts": turn.execution.http_attempts,
         }
+        if turn.execution.bounded and turn.resolution_reason is not None:
+            metadata["resolution_reason"] = turn.resolution_reason
+        if turn.context_metrics is not None:
+            metadata.update(turn.context_metrics)
+        if turn.evidence_metrics is not None:
+            metadata.update(turn.evidence_metrics)
+        if turn.assessment_metrics is not None:
+            metadata.update(turn.assessment_metrics)
+        if turn.verification_metrics is not None:
+            metadata.update(turn.verification_metrics)
         if telemetry is not None:
             telemetry.update(metadata)
         if self.tracer is None:
@@ -176,6 +193,12 @@ class ChatService:
                         ).end()
                 for index, call in enumerate(turn.calls):
                     call_meta = {"attempts": call["attempts"], "retries": max(0, call["attempts"] - 1)}
+                    if turn.execution.bounded and "max_output_tokens" in call:
+                        call_meta["max_output_tokens"] = call["max_output_tokens"]
+                    if turn.execution.bounded:
+                        for key in ("finish_reason", "structured_failure_kind"):
+                            if key in call:
+                                call_meta[key] = call[key]
                     if call["stage"] in {"assess", "assess_generate", "verify"}:
                         for key in ("validation_error_types", "validation_field_paths"):
                             if key in call:
@@ -223,7 +246,7 @@ class ChatService:
 
     def run(self, owner, request, request_id, *, deadline=None, prior_turns=None, telemetry=None, local_diagnostic=None,
             combined_answer=False, skip_partial_rewrite=False, retriever_factory=None,
-            company_name=None, on_stage=None, record_scope_excerpts=True):
+            company_name=None, on_stage=None, record_scope_excerpts=True, retrieval_observer=None):
         deadline = deadline if deadline is not None else monotonic() + self.deadline
         if deadline <= monotonic():
             raise deadline_error()
@@ -253,7 +276,8 @@ class ChatService:
                 factory = retriever_factory if retriever_factory is not None else self.retriever_factory
                 turn = Turn(self.model, factory(), request_id, thread.id, deadline,
                             local_diagnostic=local_diagnostic, enforce_scope=self.enforce_scope,
-                            company_name=company_name, on_stage=on_stage,
+                            company_name=company_name, on_stage=on_stage, retrieval_observer=retrieval_observer,
+                            execution=ExecutionBudget(bounded=self.workflow_mode == "bounded"),
                             debug_calls={} if self.trace_content and self.tracer is not None else None)
                 if self.timed_traces and self.tracer is not None:
                     turn.trace_observations = TimedObservations(
@@ -306,10 +330,10 @@ class ChatService:
 
 
 @contextmanager
-def live_service(*, persistent=True, threads=None, pinned=True):
+def live_service(*, persistent=True, threads=None, pinned=True, mode=None):
     suppress_provider_logs()
     values = settings_values()
-    chat = chat_settings(values, persistent=persistent)
+    chat = chat_settings(values, persistent=persistent, mode=mode)
     search = load_search_settings(ENV_PATH, live=True, require_voyage=False)
     index = replace(search.index, timeout=chat.provider_timeout, retries=chat.retries)
     search = replace(search, index=index)
@@ -355,5 +379,6 @@ def live_service(*, persistent=True, threads=None, pinned=True):
             site_index=None if pinned else UploadIndex(qdrant, gemini, search, collection=SITE_COLLECTION),
             enforce_scope=True,
             timed_traces=True,
+            mode=chat.workflow_mode,
             trace_content=(values.get("TRACE_CONTENT") or "").strip().lower() == "true",
         )
