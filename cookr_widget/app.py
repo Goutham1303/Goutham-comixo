@@ -27,6 +27,7 @@ from rag.agent.contracts import ChatRequest
 from rag.agent.errors import ChatError, deadline_error
 from rag.agent.service import live_service
 from rag.api.chat_progress import CHAT_PROGRESS
+from rag.api.logging_config import configure_app_logging, exception_type, http_error_level
 from rag.api.public_errors import PublicErrorMiddleware, http_error_response
 from deploy.runtime import service_factory_with_budget, verify_checkpoint_schema
 from rag.indexing.inputs import ENV_PATH, IndexingError, read_environment
@@ -112,7 +113,7 @@ class Window:
 def error(message, status, code, *, retry_after=None, request_id=None):
     headers = PRIVATE if retry_after is None else {**PRIVATE, "Retry-After": str(retry_after)}
     request_id = str(request_id or uuid4())
-    LOG.info("widget error request=%s code=%s status=%s", request_id, code, status)
+    LOG.log(http_error_level(status), "widget error request=%s code=%s status=%s", request_id, code, status)
     return JSONResponse({"error": code, "message": message, "request_id": request_id},
                         status_code=status, headers=headers)
 
@@ -169,6 +170,7 @@ def site_chunks(service, release):
 def create_app(service_factory=widget_service, *, settings=None, registry_factory=None):
     @asynccontextmanager
     async def lifespan(app):
+        configure_app_logging()
         app.state.config = settings or WidgetSettings.from_environment(read_environment(ENV_PATH))
         app.state.window = Window()
         app.state.running = 0
@@ -333,7 +335,7 @@ async def run_chat(state, release, owner, body, request_id, *, on_stage=None):
         return JSONResponse(result.model_dump(mode="json"), headers=PRIVATE)
     except ChatError as exc:
         # Never return provider diagnostics, prompts, thread ownership details or credentials.
-        LOG.info("widget chat request=%s status=%s", request_id, exc.status)
+        LOG.log(http_error_level(exc.status), "widget chat request=%s status=%s", request_id, exc.status)
         if exc.code == "thread_not_found":
             return error("This conversation is unavailable. Start a new chat.", 404, "thread_not_found",
                          request_id=request_id)
@@ -341,8 +343,8 @@ async def run_chat(state, release, owner, body, request_id, *, on_stage=None):
             return error("This conversation is busy. Try again shortly.", 409, "conflict", request_id=request_id)
         return error("A verified answer is unavailable right now. Please retry.", 503, "chat_unavailable",
                      request_id=request_id)
-    except Exception:  # noqa: BLE001 - exceptions may contain provider credentials
-        LOG.error("widget chat failed request=%s", request_id)
+    except Exception as exc:  # noqa: BLE001 - exceptions may contain provider credentials
+        LOG.error("widget chat failed request=%s exception_type=%s", request_id, exception_type(exc))
         return error("Chat is unavailable right now. Please retry.", 503, "chat_unavailable", request_id=request_id)
     finally:
         state.running -= 1

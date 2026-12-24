@@ -97,8 +97,8 @@ def test_documentation_is_not_public(api, path):
 def test_public_error_does_not_expose_internal_details(api, code, caplog):
     client, _, _ = api
     status, _ = CASES[code]
-    with caplog.at_level(logging.INFO, logger="rag.api.public_errors"):
-        response, request_id = send(client, code)
+    # Exercise the application startup logging configuration, not a test-only level.
+    response, request_id = send(client, code)
     body = response.json()
     allowed = {"error", "message", "request_id"}
     if status == 429:
@@ -113,6 +113,9 @@ def test_public_error_does_not_expose_internal_details(api, code, caplog):
     assert all(marker not in response.text and marker not in caplog.text for marker in PRIVATE)
     assert TRACE not in response.text
     assert request_id in caplog.text and TRACE in caplog.text
+    if status >= 500 or status == 429:
+        assert any(record.levelno >= logging.WARNING and request_id in record.getMessage()
+                   for record in caplog.records)
 
 
 @pytest.mark.parametrize("delay", [-1, float("inf"), float("nan"), "10", True, 86401])
@@ -176,8 +179,7 @@ def test_unexpected_error_before_chat_service(api, monkeypatch, caplog):
         raise RuntimeError(PRIVATE[0])
 
     monkeypatch.setattr("rag.api.main.authenticate", unexpected_auth)
-    with caplog.at_level(logging.INFO, logger="rag.api.public_errors"):
-        response, request_id = send(client, "test-success")
+    response, request_id = send(client, "test-success")
     assert response.status_code == 500
     assert response.json() == {
         "error": "internal_error",
@@ -185,7 +187,9 @@ def test_unexpected_error_before_chat_service(api, monkeypatch, caplog):
         "request_id": request_id,
     }
     assert response.headers["Cache-Control"] == "no-store"
-    assert request_id in caplog.text
+    assert any(record.levelno >= logging.ERROR and request_id in record.getMessage()
+               and "exception_type=RuntimeError" in record.getMessage()
+               for record in caplog.records)
     assert PRIVATE[0] not in response.text and PRIVATE[0] not in caplog.text
     assert client.get("/health/live").status_code == 200
 
@@ -197,14 +201,16 @@ def test_unexpected_error_in_deployment_wrapper(caplog):
         raise RuntimeError(PRIVATE[0])
 
     app.state.chat_app = broken_app
-    with caplog.at_level(logging.INFO, logger="rag.api.public_errors"):
-        response = TestClient(app).post("/v1/chat", json={"question": "test"})
+    response = TestClient(app).post("/v1/chat", json={"question": "test"})
     assert response.status_code == 500
     assert set(response.json()) == {"error", "message", "request_id"}
     assert response.json()["error"] == "internal_error"
     request_id = response.json()["request_id"]
     assert str(UUID(request_id)) == request_id
-    assert request_id in caplog.text and PRIVATE[0] not in caplog.text
+    assert any(record.levelno >= logging.ERROR and request_id in record.getMessage()
+               and "exception_type=RuntimeError" in record.getMessage()
+               for record in caplog.records)
+    assert PRIVATE[0] not in caplog.text
     assert PRIVATE[0] not in response.text
 
 
@@ -226,3 +232,41 @@ def test_no_second_response_if_stream_already_started(caplog):
     assert error.value.__suppress_context__
     assert PRIVATE[0] not in str(error.value) and PRIVATE[0] not in caplog.text
     assert len(sent) == 1 and sent[0]["type"] == "http.response.start"
+
+
+def test_unexpected_chat_service_failure_logs_type(api, caplog):
+    client, _, _ = api
+    response, request_id = send(client, "unexpected")
+    assert response.status_code == 500
+    assert response.json()["request_id"] == request_id
+    assert set(response.json()) == {"error", "message", "request_id"}
+    assert any(record.levelno >= logging.ERROR and request_id in record.getMessage()
+               and "exception_type=RuntimeError" in record.getMessage()
+               for record in caplog.records)
+    assert PRIVATE[0] not in response.text and PRIVATE[0] not in caplog.text
+    assert all(not record.exc_info for record in caplog.records if request_id in record.getMessage())
+
+
+def test_default_logging_uses_stderr_once_in_fresh_process():
+    """Do not rely on pytest's logging configuration or set the log level."""
+    import subprocess
+    import sys
+
+    script = """
+import logging
+from rag.api.logging_config import configure_app_logging
+root_level = logging.getLogger().level
+provider_level = logging.getLogger("httpx").level
+configure_app_logging()
+configure_app_logging()
+assert logging.getLogger().level == root_level
+assert logging.getLogger("httpx").level == provider_level
+logging.getLogger("rag.api.public_errors").info("api-default-log")
+logging.getLogger("cookr_widget.app").warning("widget-default-log")
+logging.getLogger("deploy.runtime").error("deployment-default-log")
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True,
+                            text=True, check=True, timeout=15)
+    assert result.stderr.count("api-default-log") == 1
+    assert result.stderr.count("widget-default-log") == 1
+    assert result.stderr.count("deployment-default-log") == 1

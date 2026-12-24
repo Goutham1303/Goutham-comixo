@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from rag.agent.errors import ChatError
+from rag.api.logging_config import exception_type, http_error_level
 
 LOG = logging.getLogger(__name__)
 
@@ -67,7 +68,8 @@ def public_error_response(request, exc):
     # request text, arbitrary codes or the unfiltered diagnostic object.
     trace_id = getattr(exc, "trace_id", None)
     trace_id = trace_id if isinstance(trace_id, str) and re.fullmatch(r"[0-9a-f]{32}", trace_id) else None
-    LOG.info("chat request=%s code=%s status=%s trace_id=%s", request_id, code, exc.status, trace_id)
+    LOG.log(http_error_level(exc.status), "chat request=%s code=%s status=%s trace_id=%s",
+            request_id, code, exc.status, trace_id)
 
     return JSONResponse(status_code=exc.status, content=body, headers=headers)
 
@@ -112,12 +114,13 @@ class PublicErrorMiddleware:
 
         try:
             await self.app(scope, receive, track_start)
-        except Exception:
+        except Exception as exc:
             request = Request(scope, receive=receive)
             request_id = getattr(request.state, "request_id", None) or str(uuid4())
             request.state.request_id = request_id
             # Do not log the exception, traceback, headers or request content.
-            LOG.error("unexpected HTTP failure request=%s response_started=%s", request_id, started)
+            LOG.error("unexpected HTTP failure request=%s exception_type=%s response_started=%s",
+                      request_id, exception_type(exc), started)
             if started:
                 # HTTP status and headers are already committed. Abort the
                 # response rather than sending a second header or fake success.

@@ -281,3 +281,37 @@ def test_unexpected_registry_error_uses_public_contract(widget, monkeypatch, cap
     assert body["request_id"] in caplog.text
     assert private not in response.text and private not in caplog.text
     assert client.get("/health/live").status_code == 200
+
+
+def test_widget_server_errors_are_logged_at_warning(widget, caplog):
+    client, service, _ = widget
+    headers = auth(token(client))
+    service.fail = True
+    response = client.post("/widget/chat?site=cookr", headers=headers, json={"question": "Hello"})
+    request_id = headers["Idempotency-Key"]
+    assert response.status_code == 503
+    assert response.json()["request_id"] == request_id
+    assert any(record.levelno >= logging.WARNING and request_id in record.getMessage()
+               for record in caplog.records)
+    assert "PRIVATE" not in response.text and "PRIVATE" not in caplog.text
+
+
+def test_widget_unexpected_error_logs_type(widget, monkeypatch, caplog):
+    client, service, _ = widget
+    headers = auth(token(client))
+    request_id = headers["Idempotency-Key"]
+
+    def broken_service(*args, **kwargs):
+        raise ConnectionError("PRIVATE_WIDGET_EXCEPTION")
+
+    monkeypatch.setattr(service, "run", broken_service)
+    response = client.post("/widget/chat?site=cookr", headers=headers, json={"question": "Hello"})
+    assert response.status_code == 503
+    assert response.json()["request_id"] == request_id
+    assert set(response.json()) == {"error", "message", "request_id"}
+    assert any(record.levelno >= logging.ERROR and request_id in record.getMessage()
+               and "exception_type=ConnectionError" in record.getMessage()
+               for record in caplog.records)
+    assert "PRIVATE_WIDGET_EXCEPTION" not in response.text
+    assert "PRIVATE_WIDGET_EXCEPTION" not in caplog.text
+    assert all(not record.exc_info for record in caplog.records if request_id in record.getMessage())

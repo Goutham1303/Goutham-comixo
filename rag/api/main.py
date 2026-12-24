@@ -1,5 +1,6 @@
 import asyncio
 import hmac
+import logging
 import os
 from contextlib import ExitStack, asynccontextmanager
 from threading import Lock
@@ -16,11 +17,13 @@ from rag.agent.contracts import ChatRequest, ChatResponse
 from rag.agent.errors import ChatError, deadline_error
 from rag.agent.service import live_service
 from rag.agent.settings import chat_settings, settings_values
+from rag.api.logging_config import configure_app_logging, exception_type
 from rag.api.public_errors import PublicErrorMiddleware, http_error_response, public_error_response
 from rag.indexing.inputs import IndexingError
 from rag.indexing.providers import PROVIDER_GUARD
 
 BEARER = HTTPBearer(auto_error=False)
+LOG = logging.getLogger(__name__)
 
 
 def authenticate(credentials, tokens):
@@ -41,6 +44,7 @@ def create_app(service=None, tokens=None):
 
     @asynccontextmanager
     async def lifespan(app):
+        configure_app_logging()
         with ExitStack() as stack:
             app.state.resources = stack
             yield
@@ -110,7 +114,8 @@ def create_app(service=None, tokens=None):
                             retryable=True) from None
         except ChatError:
             raise
-        except Exception:  # noqa: BLE001 - report an opaque fault rather than SDK or DSN details
+        except Exception as exc:  # noqa: BLE001 - report an opaque fault rather than SDK or DSN details
+            LOG.error("unexpected chat failure request=%s exception_type=%s", request_id, exception_type(exc))
             raise ChatError("internal_error", 500, "The chat request could not be completed.") from None
 
     return app
