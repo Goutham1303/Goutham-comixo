@@ -221,3 +221,42 @@ The lower-level test
 also forces fourth and repeated calls/attempts to fail independently of the
 graph. All production workflow, prompts, provider configuration, and public
 API logic are unchanged by these review tests.
+
+## PR7 review: request granularity and case 010
+
+The saved optimized v1 development run for cookr-010 retrieved the gold
+subscription evidence and returned supported facts about adjustable
+delivery days and breakfast/lunch/dinner options, but marked an additional
+specific-meal-selection detail missing. The earlier baseline returned a
+full answer. The question admits a narrower reading about individual
+dishes; the existing reference answer uses meal categories. The golden
+label is unchanged. The goal is an explicitly qualified answer at the
+documented level, not an assertion that individual dishes can be chosen.
+
+The bounded assessment prompt now distinguishes a general capability or
+category request from finer-grained details the user did not ask for.
+The independent verifier checks this distinction against the permitted
+question, flags invented missing details, and still rejects unsupported
+specific capabilities or omitted actual requests. A requested exact value
+or option that is unavailable remains a legitimate limitation.
+
+The application does not automatically delete limitations, upgrade a
+partial answer, or accept a rejected verdict. Schema, citation checks,
+retrieval, provider privacy, per-stage output limits and the three-call
+budget are unchanged. The added prompt instructions modestly increase
+input text; measure actual token usage in the next development evaluation.
+
+Offline integration tests use generic workshop fixtures and the real
+service, graph and OpenRouter adapter. They verify prompt delivery at both
+stages, a complete scoped answer, a genuine partial answer, rejection of
+invented limitations, rejection of omitted requests, rejection of
+unsupported specific options, and rejection of an already answerable
+missing label. These are scripted provider results, not evidence that a
+live model consistently follows the new prompts.
+
+Run the targeted development cases against golden v2 using fresh
+checkpoints before reporting a fix. Include cookr-010, the genuine partial
+answer controls cookr-027 and cookr-036, unsupported cookr-024 and restricted
+cookr-051. Do not run or tune against the held-out split during this review.
+Report an actual improvement only if the live response is complete at
+the requested granularity, factually supported, cited and verified.
