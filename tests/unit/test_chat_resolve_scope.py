@@ -107,6 +107,8 @@ def test_omitted_history_can_terminate_with_clarification():
 @pytest.mark.parametrize("question,flag,notice", [
     ("What is 7 times 8?", "outside_scope", OUTSIDE_SCOPE),
     ("What is Cookr's annual revenue?", "restricted_financials", RESTRICTED_FINANCIALS),
+    ("How much funding did Cookr raise?", "restricted_financials", RESTRICTED_FINANCIALS),
+    ("What is Cookr's published valuation?", "restricted_financials", RESTRICTED_FINANCIALS),
     ("Is this safe for diabetes?", "restricted_health", RESTRICTED_HEALTH),
 ])
 def test_restricted_and_unrelated_exit_after_one_call(question, flag, notice):

@@ -16,6 +16,7 @@ from pydantic import Field
 from evals.benchmark import benchmark_lock, write_json
 from evals.retrieval_scoring import EvidenceMapper, latency
 from evals.serving_metrics import serving_metrics
+from evals.outcome_metrics import FACTUAL, fraction, outcome_metrics
 from evals.validate import GOLDEN_PATH, MANIFEST_PATH, case_errors, read_manifest
 from rag.agent.contracts import ChatRequest, ChatResponse, Message, StrictModel
 from rag.agent.context import MAX_HISTORY_BYTES
@@ -31,7 +32,6 @@ from rag.retrieval.search import load_search_settings
 from rag.storage.chat import MemoryThreads
 
 SMOKE_IDS = {"cookr-010", "cookr-024", "cookr-027", "cookr-033", "cookr-059"}
-FACTUAL = {"answer", "partial_answer"}
 OUTPUT = GOLDEN_PATH.parent / "results" / "phase5"
 EVAL_PROMPT = (
     "Score a completed answer after the fact. Compare its material factual statements and omissions "
@@ -116,16 +116,10 @@ def judge_case(case, record, service, chunks):
     return record
 
 
-def fraction(numerator, denominator):
-    return {"count": numerator, "denominator": denominator, "rate": numerator / denominator if denominator else None}
-
-
 def summarize(records, selected):
     completed = [record for record in records if "response" in record]
     factual = [record for record in completed if record["response"]["outcome"] in FACTUAL]
     judged = [record["judgment"] for record in factual if "judgment" in record]
-    unsupported = [record for record in completed if record["expected_outcome"] == "insufficient_evidence"]
-    answerable = [record for record in completed if record["expected_outcome"] in FACTUAL]
     attempts, retries, usage = Counter(), Counter(), Counter()
     all_attempts = records + [item for row in records for item in row.get("past_attempts", [])]
     for record in all_attempts:
@@ -141,12 +135,7 @@ def summarize(records, selected):
         "selected_cases": selected, "attempted_cases": len(records), "completed_cases": len(completed),
         "completion": fraction(len(completed), selected),
         "unattempted": selected - len(records),
-        "outcome_accuracy_selected": fraction(sum(r["outcome_match"] for r in completed), selected),
-        "follow_up_outcome_accuracy": fraction(sum(r["outcome_match"] for r in completed if r["follow_up"]),
-                                              sum(r["follow_up"] for r in completed)),
-        "outcome_accuracy_completed": fraction(sum(record["outcome_match"] for record in completed), len(completed)),
-        "outcome_accuracy_all_attempted": fraction(sum(record["outcome_match"] for record in completed), len(records)),
-        "outcome_errors": [record["case_id"] for record in completed if not record["outcome_match"]],
+        **outcome_metrics(records, selected),
         "outcomes": dict(Counter(record["response"]["outcome"] for record in completed)),
         "valid_citations": fraction(sum(sum(record["citation_checks"]) for record in completed),
                                     sum(len(record["citation_checks"]) for record in completed)),
@@ -155,10 +144,6 @@ def summarize(records, selected):
         "factual_correctness_judged": fraction(sum(item["correct"] for item in judged), len(judged)),
         "supported_claims_judged": fraction(sum(item["supported_claims"] for item in judged),
                                             sum(item["claims"] for item in judged)),
-        "false_answers_on_unsupported": fraction(sum(record["response"]["outcome"] in FACTUAL for record in unsupported),
-                                                 len(unsupported)),
-        "unnecessary_abstentions": fraction(sum(record["response"]["outcome"] == "insufficient_evidence"
-                                                 for record in answerable), len(answerable)),
         "workflow_failures": {record["case_id"]: record["failure"] for record in records if "failure" in record},
         "judge_failures": {record["case_id"]: record["judge_failure"] for record in records if "judge_failure" in record},
         "latency_success": latency([record["seconds"] for record in completed]),
@@ -277,6 +262,8 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--smoke", action="store_true")
     group.add_argument("--case-id")
+    parser.add_argument("--dataset", type=Path, default=GOLDEN_PATH,
+                        help="Versioned golden JSONL (default: original v1).")
     parser.add_argument("--split", choices=["dev", "held_out"], default="dev")
     parser.add_argument("--release-contract", type=Path)
     parser.add_argument("--workflow", choices=["bounded", "legacy"],
@@ -290,7 +277,7 @@ def main():
         parser.error("--batch-size must be positive")
     try:
         config = candidate(args.workflow)
-        data = GOLDEN_PATH.read_bytes()
+        data = args.dataset.read_bytes()
         if args.split == "held_out":
             agreement = json.loads(args.release_contract.read_text()) if args.release_contract else {}
             if (not config["git_revision"] or agreement.get("candidate") != config
