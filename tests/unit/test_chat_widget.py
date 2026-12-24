@@ -129,9 +129,11 @@ def test_widget_rejects_expired_tokens_large_requests_and_private_errors(widget,
     assert client.post("/widget/chat?site=other", headers=headers, json=data).status_code == 404
     assert client.post("/widget/chat?site=cookr", headers={**headers, "Origin": HOST}, json=data).status_code == 403
     assert client.post("/widget/chat?site=cookr", headers=auth("x" + session), json=data).status_code == 401
-    assert client.post("/widget/chat?site=cookr", headers=headers, json={"question": "  "}).status_code == 422
-    assert client.post("/widget/chat?site=cookr", headers={**headers, "Content-Type": "application/json"},
-                       content=b"x" * (MAX_BODY + 1)).status_code == 413
+    invalid = client.post("/widget/chat?site=cookr", headers=headers, json={"question": "  "})
+    assert invalid.status_code == 422 and invalid.json()["request_id"] == headers["Idempotency-Key"]
+    oversized = client.post("/widget/chat?site=cookr", headers={**headers, "Content-Type": "application/json"},
+                            content=b"x" * (MAX_BODY + 1))
+    assert oversized.status_code == 413 and oversized.json()["request_id"] == headers["Idempotency-Key"]
     service.fail = True
     reply = client.post("/widget/chat?site=cookr", headers=headers, json=data)
     assert reply.status_code == 503 and "PRIVATE" not in reply.text
@@ -152,10 +154,14 @@ def test_widget_bounds_session_issuance_and_chat_attempts(widget, monkeypatch):
     rejected = client.post("/widget/chat?site=cookr", headers=headers, json={"question": "Hello"})
     assert rejected.status_code == 429 and rejected.headers["retry-after"] == "59"
     assert set(rejected.json()) == {"error", "message", "request_id"}
+    assert rejected.json()["request_id"] == headers["Idempotency-Key"]
     assert len(service.calls) == 8
     for _ in range(11):
         token(client)
-    assert client.post("/widget/session?site=cookr", headers=HEADERS).status_code == 429
+    request_id = str(uuid4())
+    rejected_session = client.post("/widget/session?site=cookr", headers={**HEADERS, "Idempotency-Key": request_id})
+    assert rejected_session.status_code == 429
+    assert rejected_session.json()["request_id"] == request_id
 
 
 @pytest.mark.parametrize("origin", [
@@ -315,3 +321,68 @@ def test_widget_unexpected_error_logs_type(widget, monkeypatch, caplog):
     assert "PRIVATE_WIDGET_EXCEPTION" not in response.text
     assert "PRIVATE_WIDGET_EXCEPTION" not in caplog.text
     assert all(not record.exc_info for record in caplog.records if request_id in record.getMessage())
+
+
+@pytest.mark.parametrize("body", [b'{"question":""}', b'{"question":"   "}',
+                                 b'{"question":null}', b'{"question":', b'{}'])
+def test_widget_invalid_question_preserves_browser_id(widget, body, caplog):
+    client, service, _ = widget
+    headers = {**auth(token(client)), "Content-Type": "application/json"}
+    request_id = headers["Idempotency-Key"]
+    response = client.post("/widget/chat?site=cookr", headers=headers, content=body)
+    assert response.status_code == 422
+    assert response.json()["error"] == "invalid_question"
+    assert set(response.json()) == {"error", "message", "request_id"}
+    assert response.json()["request_id"] == request_id
+    assert request_id in caplog.text
+    assert service.calls == []
+
+
+def test_widget_ip_rate_limit_preserves_browser_id_before_auth(widget, monkeypatch, caplog):
+    client, service, _ = widget
+    monkeypatch.setattr("cookr_widget.app.monotonic", lambda: 241.0)
+    # Invalid credentials still consume the existing IP budget; no provider calls.
+    for _ in range(15):
+        assert client.post("/widget/chat?site=cookr", headers=auth("invalid"), json={"question": "Hello"}).status_code == 401
+    headers = auth("invalid")
+    response = client.post("/widget/chat?site=cookr", headers=headers, json={"question": "Hello"})
+    assert response.status_code == 429 and response.headers["retry-after"] == "59"
+    assert response.json()["request_id"] == headers["Idempotency-Key"]
+    assert headers["Idempotency-Key"] in caplog.text
+    assert service.calls == []
+    # Preserve the rate-limit decision even when the client sends an invalid ID.
+    invalid = "PRIVATE_INVALID_ID"
+    rejected = client.post("/widget/chat?site=cookr", headers={**headers, "Idempotency-Key": invalid},
+                           json={"question": "Hello"})
+    assert rejected.status_code == 429
+    assert str(UUID(rejected.json()["request_id"])) == rejected.json()["request_id"]
+    assert invalid not in rejected.text and invalid not in caplog.text
+
+
+@pytest.mark.parametrize("bad_id", [None, "", "PRIVATE_INVALID_ID"])
+def test_widget_invalid_id_stays_rejected_without_echo(widget, bad_id, caplog):
+    client, service, _ = widget
+    headers = auth(token(client))
+    if bad_id is None:
+        del headers["Idempotency-Key"]
+    else:
+        headers["Idempotency-Key"] = bad_id
+    response = client.post("/widget/chat?site=cookr", headers=headers, json={"question": "Hello"})
+    assert response.status_code == 422
+    assert response.json()["error"] == "invalid_request_id"
+    assert str(UUID(response.json()["request_id"])) == response.json()["request_id"]
+    if bad_id:
+        assert bad_id not in response.text and bad_id not in caplog.text
+    assert service.calls == []
+
+
+def test_widget_global_rate_limit_preserves_browser_id(widget, monkeypatch):
+    client, service, _ = widget
+    monkeypatch.setattr("cookr_widget.app.monotonic", lambda: 241.0)
+    headers = auth(token(client))
+    # Simulate aggregate traffic from other IPs without generating provider calls.
+    client.app.state.window.counts[("chat",)] = 60
+    response = client.post("/widget/chat?site=cookr", headers=headers, json={"question": "Hello"})
+    assert response.status_code == 429 and response.headers["retry-after"] == "59"
+    assert response.json()["request_id"] == headers["Idempotency-Key"]
+    assert service.calls == []

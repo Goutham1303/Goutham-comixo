@@ -118,31 +118,46 @@ def error(message, status, code, *, retry_after=None, request_id=None):
                         status_code=status, headers=headers)
 
 
+def browser_request_id(request: Request) -> UUID | None:
+    """Correlate a valid client UUID without trusting arbitrary header text.
+
+    Parsing before rate limiting does not authorize a request or change the
+    order of rejection. Missing or invalid IDs are never echoed to clients.
+    """
+    try:
+        request_id = UUID(request.headers.get("idempotency-key", ""))
+    except ValueError:
+        return None
+    request.state.request_id = str(request_id)
+    return request_id
+
+
 def get_release(request):
+    request_id = getattr(request.state, "request_id", None)
     keys = request.query_params.getlist("site")
     if len(keys) != 1 or not SITE_KEY.fullmatch(keys[0]):
-        return error("This chat is not configured.", 404, "unknown_site")
+        return error("This chat is not configured.", 404, "unknown_site", request_id=request_id)
     try:
         release = request.app.state.registry.get(keys[0])
     except (Error, PoolTimeout, IndexingError):
-        return error("Chat is temporarily unavailable.", 503, "registry_unavailable")
+        return error("Chat is temporarily unavailable.", 503, "registry_unavailable", request_id=request_id)
     if release is None:
-        return error("This chat is not configured.", 404, "unknown_site")
+        return error("This chat is not configured.", 404, "unknown_site", request_id=request_id)
     return release
 
 
-async def chat_body(request):
+async def chat_body(request, *, request_id: UUID):
     if request.headers.get("content-type", "").split(";", 1)[0].lower().strip() != "application/json":
-        return error("Send the question as JSON.", 415, "invalid_content_type")
+        return error("Send the question as JSON.", 415, "invalid_content_type", request_id=request_id)
     buffer = bytearray()
     try:
         async for chunk in request.stream():
             if len(buffer) + len(chunk) > MAX_BODY:
-                return error("The request is too large.", 413, "body_too_large")
+                return error("The request is too large.", 413, "body_too_large", request_id=request_id)
             buffer.extend(chunk)
         return ChatRequest.model_validate(json.loads(buffer), strict=False)
     except (ValidationError, ValueError, ClientDisconnect):
-        return error("Enter a question of up to 2,000 characters.", 422, "invalid_question")
+        return error("Enter a question of up to 2,000 characters.", 422, "invalid_question", request_id=request_id)
 
 
 @contextmanager
@@ -224,10 +239,12 @@ def create_app(service_factory=widget_service, *, settings=None, registry_factor
         state = request.app.state
         if request.headers.get("origin") != state.config.origin:
             return error("Open the chat from its widget page.", 403, "invalid_origin")
+        request_id = browser_request_id(request)  # Optional for session creation.
         ip = request.client.host if request.client else "unknown"
         after = state.window.charge([(("sessions",), 120), (("sessions", ip), 12)])
         if after is not None:
-            return error("Too many requests. Try again shortly.", 429, "rate_limited", retry_after=after)
+            return error("Too many requests. Try again shortly.", 429, "rate_limited",
+                         retry_after=after, request_id=request_id)
         release = await run_in_threadpool(get_release, request)
         if isinstance(release, JSONResponse):
             return release
@@ -240,27 +257,28 @@ def create_app(service_factory=widget_service, *, settings=None, registry_factor
         state = request.app.state
         if request.headers.get("origin") != state.config.origin:
             return error("Open the chat from its widget page.", 403, "invalid_origin")
+        request_id = browser_request_id(request)
         ip = request.client.host if request.client else "unknown"
         after = state.window.charge([(("chat",), 60), (("chat", ip), 15)])
         if after is not None:
-            return error("Too many messages. Try again shortly.", 429, "rate_limited", retry_after=after)
+            return error("Too many messages. Try again shortly.", 429, "rate_limited",
+                         retry_after=after, request_id=request_id)
         release = await run_in_threadpool(get_release, request)
         if isinstance(release, JSONResponse):
             return release
         credentials = request.headers.get("authorization", "")
         owner = state.config.owner(credentials[7:], release) if credentials.startswith("Bearer ") else None
         if owner is None:
-            return error("This chat session expired. Reconnect to use the active guide.", 401, "session_expired")
-        try:
-            request_id = UUID(request.headers.get("idempotency-key", ""))
-        except ValueError:
+            return error("This chat session expired. Reconnect to use the active guide.", 401, "session_expired",
+                         request_id=request_id)
+        if request_id is None:
             return error("A valid request ID is required.", 422, "invalid_request_id")
-        request.state.request_id = str(request_id)
 
         after = state.window.charge([(("owner", owner), 8)])
         if after is not None:
-            return error("Too many messages. Try again shortly.", 429, "rate_limited", retry_after=after)
-        body = await chat_body(request)
+            return error("Too many messages. Try again shortly.", 429, "rate_limited",
+                         retry_after=after, request_id=request_id)
+        body = await chat_body(request, request_id=request_id)
         if not isinstance(body, ChatRequest):
             return body
         if state.running >= MAX_RUNNING:
