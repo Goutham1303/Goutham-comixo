@@ -162,3 +162,62 @@ query remain distinct; existing local scope rejection checks are unchanged.
 Mixed-request reliability remains model-dependent and must be tested live.
 No additional calls, retries, schema fields in model outputs or public API
 changes are introduced.
+
+## PR7 review: per-question call-budget proof
+
+The bounded workflow admits one ordered prefix of resolve_scope,
+assess_generate and verify. It cannot retry a chat HTTP attempt, and it
+cannot admit a fourth logical call. This is a runtime budget check, not
+just a prompt or an observed maximum in an evaluation.
+
+The offline integration test
+`tests/unit/test_bounded_conversation_budget.py::test_same_thread_followup_never_exceeds_three_provider_calls`
+runs the real ChatService, LangGraph, MemoryThreads and OpenRouter adapter.
+Only the retrieved passages and remote HTTP responses are fixtures. Each
+scenario completes an initial question, submits a follow-up using the
+server-issued thread ID, and submits a subsequent question in that same
+conversation. No synthetic prior_turns are supplied.
+
+| Follow-up scenario | Logical calls / actual HTTP dispatches |
+| --- | --- |
+| Supported, verified answer | 3 / 3 |
+| Clarification or refusal before retrieval | 1 / 1 |
+| Retrieval returns no evidence | 1 / 1 |
+| Local quotation validation rejects | 2 / 2 |
+| Negative independent verdict | 3 / 3 |
+| Timeout during resolution or assessment | 1 / 1 or 2 / 2 |
+| Verification timeout, HTTP 503 or HTTP 429 | 3 / 3 |
+| Verification invalid JSON, invalid schema, wrong list length or truncated output | 3 / 3 |
+
+The test independently counts HTTP dispatches using httpx.MockTransport,
+checks exact schema order and 300/600/300 output budgets, and compares
+dispatch counts with service telemetry. Provider retries are deliberately
+configured to three; bounded mode must still make one attempt per stage.
+For each three-call follow-up, a deliberate fourth Turn.ask is rejected
+with llm_budget_exhausted before any further HTTP dispatch. Successful
+committed requests (including safe abstentions and clarifications) replay
+with zero new requests; reusing their key for another question fails with
+idempotency_conflict. Technical failures publish no draft and create no
+successful receipt; the next user's turn gets its own budget and retains
+only committed history.
+
+The guarantee covers one bounded service execution; separate user requests
+receive separate budgets. Failed technical requests do not have committed
+idempotency receipts, so a client deliberately retrying an unsuccessful
+request starts a new execution. Evaluation judges, embedding and retrieval
+API attempts are not chat completion calls. Legacy evaluation mode is
+outside this guarantee. The offline test proves control flow and provider
+dispatch limits, not the quality of real model decisions or live transport.
+
+Run from the repository root:
+
+```powershell
+python -m pytest -q tests/unit/test_bounded_conversation_budget.py
+python -m pytest -q tests/unit/test_chat_execution.py tests/unit/test_bounded_service.py tests/unit/test_bounded_verify.py tests/unit/test_openrouter_chat.py
+```
+
+The lower-level test
+`tests/unit/test_chat_execution.py::TestExecutionBudget::test_bounded_path_has_three_calls_and_attempts`
+also forces fourth and repeated calls/attempts to fail independently of the
+graph. All production workflow, prompts, provider configuration, and public
+API logic are unchanged by these review tests.
