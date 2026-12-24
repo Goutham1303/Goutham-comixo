@@ -129,16 +129,25 @@ Before public traffic is enabled, the account owner must verify:
 
 - Purchased credits, sufficient balance, and the exact deployed key's account.
 - [Privacy settings](https://openrouter.ai/settings/privacy): disable training
-  and optional input/output content logging; enforce ZDR for applicable model
-  groups, including Google; select **ZDR only**, not Allow Safety Retention.
+  and optional input/output content logging; keep ZDR enforcement enabled for
+  applicable model groups. For the Google model group, select **Allow Safety
+  Retention** (not ZDR only), as approved for Gemini. This permits eligible
+  safety-retention endpoints while keeping the mandatory request-level controls.
+  Keep the stricter ZDR-only policy for other model groups unless approved otherwise.
+- Safety Retention permits retention for abuse prevention, not model training.
+  Under applicable Google Cloud terms, Google may retain flagged prompts for up
+  to 90 days for abuse investigation; see Google's
+  [abuse monitoring policy](https://docs.cloud.google.com/gemini/platform/models/safety/abuse-monitoring).
+  Confirm the actual selected endpoint's policy and account agreement before
+  public traffic; this is not a guarantee of unconditional zero retention.
 - At least one eligible paid endpoint supports the requested structured JSON
   output and all other request parameters under that account's privacy policy.
   Check the [ZDR guide](https://openrouter.ai/docs/guides/features/zdr),
   model endpoints and the `/api/v1/endpoints/zdr` preview, then run a
   synthetic live smoke test with the actual key. Endpoint availability can change.
-- Review the provider's disclosed legal retention exceptions against the launch
-  requirement with the lead. ZDR means no routine content retention, not an
-  independent guarantee that no data is ever retained under any circumstances.
+- Record the approved Google safety-retention exception and verify any other
+  provider-specific legal or retention exceptions with the lead. Never describe
+  the Google configuration as absolute zero retention.
 
 Every request from `OpenRouterChat.ask()` has this mandatory provider block:
 

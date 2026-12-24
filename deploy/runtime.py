@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from evals.validate import MANIFEST_PATH
 from rag.agent.errors import ChatError
 from rag.agent.service import live_service, suppress_provider_logs
+from rag.api.logging_config import configure_app_logging
 from rag.api.main import create_app
 from rag.api.public_errors import PublicErrorMiddleware, public_error_response
 from rag.indexing.inputs import (
@@ -96,6 +97,7 @@ def staging_service():
 def deployment(service_factory=staging_service, verify=verify_artifacts):
     @asynccontextmanager
     async def lifespan(app):
+        configure_app_logging()
         suppress_provider_logs()
         require_staging()
         bearer = os.environ.get("COOKR_DEV_AUTH_TOKEN", "")
