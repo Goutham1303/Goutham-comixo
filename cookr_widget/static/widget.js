@@ -45,7 +45,7 @@ async function post(path, headers, data, onProgress) {
     throw requestError(result, response.status);
   }
   if (onProgress && response.headers.get("content-type")?.includes("application/x-ndjson")) {
-    return readChatStream(response, onProgress, (result) => requestError(result, result.status));
+    return readChatStream(response, onProgress, (result, status) => requestError(result, status ?? result.status));
   }
   return response.json();
 }

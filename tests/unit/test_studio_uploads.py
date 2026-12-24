@@ -189,7 +189,11 @@ def studio_uploads(monkeypatch, request):
 
     def complete(path, *, json, timeout):
         assert path == "chat/completions" and 0 < timeout <= 12
-        assert json["provider"] == {"require_parameters": True}
+        assert json["provider"] == {
+            "require_parameters": True,
+            "data_collection": "deny",
+            "zdr": True,
+        }
         assert json["response_format"]["json_schema"]["strict"]
         system, user = json["messages"]
         response = generate_content(contents=user["content"], system=system["content"])

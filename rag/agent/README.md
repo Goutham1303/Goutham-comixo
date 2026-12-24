@@ -66,7 +66,39 @@ If a response is lost, replay the same request body with the same idempotency ke
 | `409` | The thread is busy or the idempotency key conflicts with an earlier request. |
 | `422` | The request is invalid. |
 | `429` | A provider is throttling requests. |
-| `502`, `503`, `504` | Provider or service failure. Errors include a code and a retryable flag. The overall deadline has a distinct `504` code. |
+| `502`, `503`, `504` | Provider or service failure. Errors include a stable code, generic message and request ID. The overall deadline has a distinct `504` code. |
+
+### Public API hygiene (G5 and G6)
+
+Both the standalone chat API and the root-mounted deployment disable Swagger,
+ReDoc, the OAuth redirect helper and the public OpenAPI schema. These paths
+return 404 once the service is ready. Local HTTP clients continue to work.
+
+Public chat errors expose exactly `error`, `message`, and `request_id`.
+A valid retry delay may be returned for throttling or unavailability only
+in the standard `Retry-After` header. Retryability remains internal.
+The widget uses the same three-field error payload; NDJSON error events keep
+the failure status in the surrounding event envelope, not the error payload.
+An HTTP error boundary also normalizes unexpected application failures before
+response headers are sent, with a safe request ID in logs and no raw exception.
+If a stream has already started, the connection must fail safely rather than
+trying to send a second HTTP response; the client handles an interrupted stream.
+Startup/lifespan failures are not converted into HTTP responses.
+Health probes retain their separate operational readiness schema. Error responses use `Cache-Control: no-store`; 401
+responses retain the Bearer challenge. Unknown internal codes fall back to a
+generic error. No raw exception message, provider diagnostic object or
+internal trace ID is returned. Existing HTTP status and retry semantics remain
+unchanged.
+
+Operators correlate errors with the request ID in server logs and Langfuse.
+Provider diagnostics remain internal; do not print raw exceptions, provider
+bodies, credentials, prompts, evidence or history. The development evaluation
+can derive a trace ID from successful response IDs; for failures use the
+request ID in internal telemetry instead of relying on a public trace ID.
+
+Run `python -m pytest -q tests/unit/test_public_api_hygiene.py` and the full
+unit suite before deployment. Verify the four documentation paths return 404
+against the actual staging ingress after rollout.
 
 ## How the graph grounds answers
 
@@ -86,6 +118,79 @@ The graph treats retrieved text and conversation history as data. Conversation h
 | `PROVIDER_MAX_RETRIES` | Transport retry budget, independent of query rewrite and draft repair. |
 
 The application checks the deadline before provider calls and before committing the database transaction.
+
+## OpenRouter provider data controls (production launch)
+
+Use only the team-approved, funded OpenRouter account and authorized production
+API key. The current evaluated model is `google/gemini-3.5-flash-lite`;
+re-verify endpoint eligibility and obtain approval before switching models.
+
+Before public traffic is enabled, the account owner must verify:
+
+- Purchased credits, sufficient balance, and the exact deployed key's account.
+- [Privacy settings](https://openrouter.ai/settings/privacy): disable training
+  and optional input/output content logging; keep ZDR enforcement enabled for
+  applicable model groups. For the Google model group, select **Allow Safety
+  Retention** (not ZDR only), as approved for Gemini. This permits eligible
+  safety-retention endpoints while keeping the mandatory request-level controls.
+  Keep the stricter ZDR-only policy for other model groups unless approved otherwise.
+- Safety Retention permits retention for abuse prevention, not model training.
+  Under applicable Google Cloud terms, Google may retain flagged prompts for up
+  to 90 days for abuse investigation; see Google's
+  [abuse monitoring policy](https://docs.cloud.google.com/gemini/platform/models/safety/abuse-monitoring).
+  Confirm the actual selected endpoint's policy and account agreement before
+  public traffic; this is not a guarantee of unconditional zero retention.
+- At least one eligible paid endpoint supports the requested structured JSON
+  output and all other request parameters under that account's privacy policy.
+  Check the [ZDR guide](https://openrouter.ai/docs/guides/features/zdr),
+  model endpoints and the `/api/v1/endpoints/zdr` preview, then run a
+  synthetic live smoke test with the actual key. Endpoint availability can change.
+- Record the approved Google safety-retention exception and verify any other
+  provider-specific legal or retention exceptions with the lead. Never describe
+  the Google configuration as absolute zero retention.
+
+Every request from `OpenRouterChat.ask()` has this mandatory provider block:
+
+```json
+{
+  "provider": {
+    "require_parameters": true,
+    "data_collection": "deny",
+    "zdr": true
+  }
+}
+```
+
+There is no environment toggle to weaken the block. The adapter constructs the
+payload once and reuses it for bounded transport retries. OpenRouter may route
+among eligible endpoints; our application must never remove privacy constraints
+or substitute a less restrictive model/provider to recover from failure.
+
+If no eligible endpoint is available, fail closed: preserve the existing
+sanitized service error and retryability classification; do not return a fabricated
+answer or retry non-transient failures. The existing retry limit and deadline
+apply to transient errors. Do not expose raw provider bodies, credentials,
+visitor prompts, evidence or history in public errors or operational logs.
+Keep `TRACE_CONTENT=false` in deployed environments. Public API error hygiene
+must also be verified separately before launch.
+
+Run from the repository root:
+
+```powershell
+python -m pytest -q tests/unit/test_openrouter_chat.py
+python -m pytest -q tests/unit
+python -m evals.answers --smoke
+```
+
+The mock tests verify the outgoing policy, retry payload equality, fail-closed
+behaviour and redaction of provider errors. They do not verify real account
+funding, privacy settings or actual endpoint eligibility. Record those checks
+and the synthetic live smoke result as release evidence without recording keys
+or visitor content.
+
+Scope: these flags protect OpenRouter chat calls only. Direct embedding calls,
+Qdrant retrieval, Langfuse tracing, Neon storage and any future reranker have
+separate data handling requirements and must be reviewed before public launch.
 
 ## Conversation state and traces
 

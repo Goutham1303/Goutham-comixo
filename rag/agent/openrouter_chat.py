@@ -51,7 +51,12 @@ class OpenRouterChat:
                 "type": "json_schema",
                 "json_schema": {"name": schema.__name__, "schema": shape, "strict": True},
             },
-            "provider": {"require_parameters": True},
+            # Mandatory for every attempt; never relax privacy on fallback or retry.
+            "provider": {
+                "require_parameters": True,
+                "data_collection": "deny",
+                "zdr": True,
+            },
         }
 
         def request():

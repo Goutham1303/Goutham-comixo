@@ -14,7 +14,8 @@ from rag.agent.settings import chat_settings
 
 
 @pytest.mark.parametrize("model", ["google/gemini-3.8-flash", "anthropic/claude-haiku-4.5"])
-def test_openrouter_request_retries_and_logs_safe_status(model, monkeypatch, capsys):
+@pytest.mark.parametrize("first_failure", ["HTTP 429", "request timed out"])
+def test_openrouter_request_retries_and_logs_safe_status(model, first_failure, monkeypatch, capsys):
     monkeypatch.setattr("rag.indexing.providers.sleep", lambda _: None)
     config = chat_settings({
         "CHAT_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "fixture-key", "OPENROUTER_CHAT_MODEL": model,
@@ -27,10 +28,14 @@ def test_openrouter_request_retries_and_logs_safe_status(model, monkeypatch, cap
         assert request.headers["authorization"] == "Bearer fixture-key"
         body = json.loads(request.content)
         assert body["model"] == model
-        assert body["provider"]["require_parameters"] is True
+        assert body["provider"] == {
+            "require_parameters": True, "data_collection": "deny", "zdr": True,
+        }
         assert body["response_format"]["json_schema"]["strict"] is True
         requests.append(body)
         if len(requests) == 1:
+            if first_failure == "request timed out":
+                raise httpx.ReadTimeout("PRIVATE_PROVIDER_ERROR", request=request)
             return httpx.Response(429, json={"error": {"message": "PRIVATE_PROVIDER_ERROR"}})
         return httpx.Response(200, json={
             "id": "test", "object": "chat.completion", "created": 0, "model": model,
@@ -51,10 +56,59 @@ def test_openrouter_request_retries_and_logs_safe_status(model, monkeypatch, cap
         "attempt": 2, "model": model, "finish_reason": "stop", "text": '{"query":"fixture rewrite"}',
     }]
     assert len(requests) == turn.calls[0]["attempts"] == 2
+    assert requests[0] == requests[1]
     output = capsys.readouterr().out
-    assert f"[OpenRouter timing] rewrite / {model} / attempt 1" in output and "HTTP 429" in output
+    assert f"[OpenRouter timing] rewrite / {model} / attempt 1" in output and first_failure in output
     assert f"[OpenRouter timing] rewrite / {model} / attempt 2" in output and " / ok" in output
     assert all(secret not in output for secret in ("fixture-key", "PRIVATE_PROMPT", "PRIVATE_PROVIDER_ERROR"))
+
+
+@pytest.mark.parametrize("status,attempts,code,public_status,retryable", [
+    (400, 1, "provider_invalid_request", 502, False),
+    (402, 1, "provider_failure", 502, False),
+    (403, 1, "provider_failure", 502, False),
+    (404, 1, "provider_failure", 502, False),
+    (429, 2, "provider_throttled", 429, True),
+    (503, 2, "provider_failure", 503, True),
+])
+def test_openrouter_fails_closed_without_relaxing_privacy(
+    status, attempts, code, public_status, retryable, monkeypatch, capsys,
+):
+    monkeypatch.setattr("rag.indexing.providers.sleep", lambda _: None)
+    requests = []
+    model = "google/gemini-3.5-flash-lite"
+
+    def respond(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        assert body["model"] == model
+        assert body["provider"] == {
+            "require_parameters": True, "data_collection": "deny", "zdr": True,
+        }
+        return httpx.Response(status, json={
+            "error": {"message": "No eligible endpoint: PRIVATE_PROVIDER_ERROR"},
+        })
+
+    with httpx.Client(
+        base_url=OPENROUTER_BASE_URL,
+        headers={"Authorization": "Bearer fixture-key"},
+        transport=httpx.MockTransport(respond),
+    ) as client:
+        adapter = OpenRouterChat(client, model, 12, 1)
+        turn = Turn(adapter, None, uuid4(), uuid4(), monotonic() + 30)
+        with pytest.raises(ChatError) as error:
+            turn.ask("rewrite", "Rewrite the query", Rewrite, {"question": "PRIVATE_PROMPT"})
+
+    assert (error.value.code, error.value.status, error.value.retryable) == (
+        code, public_status, retryable,
+    )
+    assert len(requests) == turn.calls[0]["attempts"] == attempts
+    assert all(body == requests[0] for body in requests)
+    assert error.value.__suppress_context__
+    safe_output = str(error.value) + json.dumps(turn.calls) + capsys.readouterr().out
+    assert all(secret not in safe_output for secret in (
+        "fixture-key", "PRIVATE_PROMPT", "PRIVATE_PROVIDER_ERROR",
+    ))
 
 
 @pytest.mark.parametrize("body", [

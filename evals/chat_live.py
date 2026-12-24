@@ -92,7 +92,7 @@ def main():
             api = new_process([{"name": "partial", "id": key, "question": case["question"]}], environment)["partial"]
             body = api["body"]
             report.update(api=api, trace_id=trace_id_for(key, body["thread_id"])
-                          if api["status"] == 200 else body.get("trace_id"))
+                          if api["status"] == 200 else None)
             report["partial_with_citations"] = (api["status"] == 200 and body.get("outcome") == "partial_answer"
                                                 and bool(body.get("citations")))
         except Exception:  # noqa: BLE001 - protect worker and provider diagnostics

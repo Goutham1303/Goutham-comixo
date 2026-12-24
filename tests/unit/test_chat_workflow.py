@@ -589,7 +589,8 @@ def test_failing_then_retried_turn_has_no_duplicate_completed_messages():
     client = TestClient(create_app(chat, {"token": "owner"}))
     headers = {"Authorization": "Bearer token", "Idempotency-Key": str(request_id)}
     failure = client.post("/v1/chat", json=second.model_dump(mode="json"), headers=headers)
-    assert failure.status_code == 503 and failure.json()["retryable"]
+    assert failure.status_code == 503 and failure.json()["error"] == "provider_failure"
+    assert set(failure.json()) == {"error", "message", "request_id"}
     chat.model = good
     retry = client.post("/v1/chat", json=second.model_dump(mode="json"), headers=headers)
     assert retry.status_code == 200
@@ -1104,9 +1105,15 @@ def test_focused_report_preserves_redacted_generation_attempts(statuses, tmp_pat
     chat, _, model = service()
     ask = model.ask
 
+    internal_diagnostics = []
+
     def dispatch(stage, instruction, schema, data, turn):
         if stage == "generate":
-            return adapter.ask(stage, secret, schema, {"question": private_question, "evidence": private_passage}, turn)
+            try:
+                return adapter.ask(stage, secret, schema, {"question": private_question, "evidence": private_passage}, turn)
+            except ChatError as exc:
+                internal_diagnostics.append(exc.provider_diagnostic)
+                raise
         return ask(stage, instruction, schema, data, turn)
 
     def offline_process(requests, environment):
@@ -1129,8 +1136,12 @@ def test_focused_report_preserves_redacted_generation_attempts(statuses, tmp_pat
     for private in [private_question, private_passage, private_key, secret]:
         assert private not in saved and private not in output
     body = json.loads(saved)["api"]["body"]
-    assert body["retryable"] is False and body["error"] == "provider_invalid_request"
-    diag = body["provider_diagnostic"]
+    assert body["error"] == "provider_invalid_request"
+    assert set(body) == {"error", "message", "request_id"}
+    assert "provider_diagnostic" not in body and "trace_id" not in body
+    assert body["message"] == "A verified answer is unavailable right now."
+    assert len(internal_diagnostics) == 1
+    diag = internal_diagnostics[0]
     assert len(calls) == len(statuses)
     assert diag["schema_name"] == "Draft" and diag["stage"] == "generate"
     expected_hash = hashlib.sha256(json.dumps(provider_schema(Draft), sort_keys=True).encode())
