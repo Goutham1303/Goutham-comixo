@@ -246,7 +246,7 @@ class ChatService:
 
     def run(self, owner, request, request_id, *, deadline=None, prior_turns=None, telemetry=None, local_diagnostic=None,
             combined_answer=False, skip_partial_rewrite=False, retriever_factory=None,
-            company_name=None, on_stage=None, record_scope_excerpts=True):
+            company_name=None, on_stage=None, record_scope_excerpts=True, retrieval_observer=None):
         deadline = deadline if deadline is not None else monotonic() + self.deadline
         if deadline <= monotonic():
             raise deadline_error()
@@ -276,7 +276,7 @@ class ChatService:
                 factory = retriever_factory if retriever_factory is not None else self.retriever_factory
                 turn = Turn(self.model, factory(), request_id, thread.id, deadline,
                             local_diagnostic=local_diagnostic, enforce_scope=self.enforce_scope,
-                            company_name=company_name, on_stage=on_stage,
+                            company_name=company_name, on_stage=on_stage, retrieval_observer=retrieval_observer,
                             execution=ExecutionBudget(bounded=self.workflow_mode == "bounded"),
                             debug_calls={} if self.trace_content and self.tracer is not None else None)
                 if self.timed_traces and self.tracer is not None:

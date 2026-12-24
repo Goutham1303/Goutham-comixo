@@ -124,7 +124,14 @@ def test_independent_payload_contains_all_selected_evidence_and_permitted_questi
 ])
 def test_negative_verdict_abstains_without_repair(field, value, reason):
     question = "On which days is delivery available?" if field == "question_covered" else QUESTION
-    state, turn, model = prefix(verdict_output(**{field: value}), question=question)
+    draft = None
+    if field == "missing_parts_are_requests":
+        question = "Is delivery available on Mondays and what is the exact time?"
+
+        def draft(key):
+            return {**draft_output(key), "outcome": "partial_answer",
+                    "missing_details": ["exact delivery time"]}
+    state, turn, model = prefix(verdict_output(**{field: value}), draft=draft, question=question)
     state.update(validate(state, turn))
     state.update(verify(state, turn))
     assert not state["valid"] and not turn.bounded_verified
@@ -133,6 +140,17 @@ def test_negative_verdict_abstains_without_repair(field, value, reason):
     result = finish(state, turn)["result"]
     assert result.outcome == "insufficient_evidence" and not result.citations
     # In particular, identical fact/claim text does not override a negative coverage verdict.
+
+
+def test_empty_missing_details_negative_flag_does_not_reject_complete_answer():
+    state, turn, model = prefix(verdict_output(missing_parts_are_requests=False))
+    state.update(validate(state, turn))
+    state.update(verify(state, turn))
+    assert state["valid"] and turn.bounded_verified
+    assert turn.verification_metrics["missing_parts_are_requests"] is False
+    assert turn.verification_metrics["missing_parts_check_applicable"] is False
+    assert turn.execution.logical_calls == len(model.calls) == 3
+    assert finish(state, turn)["result"].outcome == "answer"
 
 
 @pytest.mark.parametrize("changes,reason", [

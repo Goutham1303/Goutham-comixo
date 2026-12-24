@@ -15,6 +15,7 @@ from pydantic import Field
 
 from evals.benchmark import benchmark_lock, write_json
 from evals.retrieval_scoring import EvidenceMapper, latency
+from evals.serving_retrieval import RetrievalCapture, retrieval_summary
 from evals.serving_metrics import serving_metrics
 from evals.outcome_metrics import FACTUAL, fraction, outcome_metrics
 from evals.validate import GOLDEN_PATH, MANIFEST_PATH, case_errors, read_manifest
@@ -71,14 +72,18 @@ def evaluate_case(case, service, chunks, mapper):
     request_id = uuid4()
     stats = {}
     record = {"case_id": case["id"], "expected_outcome": case["expected_outcome"], "follow_up": bool(history)}
+    capture = RetrievalCapture()
     started = perf_counter()
     try:
-        result = service.run("answer-evaluation", request, request_id, prior_turns=history, telemetry=stats)
+        result = service.run("answer-evaluation", request, request_id, prior_turns=history, telemetry=stats,
+                             retrieval_observer=capture.observe)
     except ChatError as exc:
         record["failure"] = diagnostic(exc, stats.get("failed_stage") or "infrastructure")
-        return {**record, "seconds": perf_counter() - started, "workflow": stats}
+        return {**record, "seconds": perf_counter() - started, "workflow": stats,
+                "retrieval": capture.report(case, stats, mapper, completed=False)}
     record.update(seconds=perf_counter() - started, workflow=stats, response=result.model_dump(mode="json"),
                   outcome_match=result.outcome == case["expected_outcome"])
+    record["retrieval"] = capture.report(case, stats, mapper, completed=True)
     citation_checks = local_citations(result.citations, chunks)
     record["citation_checks"] = citation_checks
     record["citation_contract_valid"] = all(citation_checks) and (
@@ -116,7 +121,7 @@ def judge_case(case, record, service, chunks):
     return record
 
 
-def summarize(records, selected):
+def summarize(records, selected, *, cases=None):
     completed = [record for record in records if "response" in record]
     factual = [record for record in completed if record["response"]["outcome"] in FACTUAL]
     judged = [record["judgment"] for record in factual if "judgment" in record]
@@ -132,6 +137,7 @@ def summarize(records, selected):
         attempts["qdrant_search"] += workflow.get("qdrant_search_attempts", 0)
     return {
         "serving_chat": serving_metrics(records),
+        **({"retrieval": retrieval_summary(cases, records)} if cases is not None else {}),
         "selected_cases": selected, "attempted_cases": len(records), "completed_cases": len(completed),
         "completion": fraction(len(completed), selected),
         "unattempted": selected - len(records),
@@ -286,7 +292,8 @@ def main():
                 raise IndexingError("Held-out evaluation requires a matching frozen candidate and release contract.")
         cases = selection(data, args.split, args.case_id, args.smoke)
         identity = {"candidate": config, "split": args.split, "golden_sha256": digest(data),
-                    "case_ids": [r["id"] for r in cases], "judge_enabled": not args.no_judge}
+                    "case_ids": [r["id"] for r in cases], "judge_enabled": not args.no_judge,
+                    "retrieval_capture_version": 1}
         if args.split == "held_out":
             identity["release_contract_sha256"] = digest(args.release_contract.read_bytes())
         if args.dry_run:
@@ -298,7 +305,7 @@ def main():
             state = load_checkpoint(path, identity)
 
             def save():
-                state["summary"] = summarize(list(state["cases"].values()), len(cases))
+                state["summary"] = summarize(list(state["cases"].values()), len(cases), cases=cases)
                 write_json(path, state)
 
             save()

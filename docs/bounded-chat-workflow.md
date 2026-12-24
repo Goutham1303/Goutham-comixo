@@ -260,3 +260,59 @@ answer controls cookr-027 and cookr-036, unsupported cookr-024 and restricted
 cookr-051. Do not run or tune against the held-out split during this review.
 Report an actual improvement only if the live response is complete at
 the requested granularity, factually supported, cited and verified.
+
+### Phase 4.1: intent alignment after the independent robustness evaluation
+
+The initial challenge-v1 evaluation completed 16 cases (13 matching outcomes).
+Three misses exposed related-background answers to single individual-status
+questions and unsupported selection of an ambiguous referent or marketplace
+role. The original checkpoint and dataset must remain unchanged.
+
+This stabilization strengthens only the bounded system instructions:
+
+- Resolve + Scope: identify the object/action and role when material. Clarify
+  unresolved referents and routes, but preserve clear or context-resolved asks.
+- Assess + Generate: evidence of a general procedure does not establish the
+  state of an individual transaction. Related background alone cannot justify
+  partial_answer; a separately requested and supported procedure still can.
+- Verify: independently reject off-target claims even when citations entail
+  the literal statements. Use the existing question_covered flag; a negative
+  verdict fails closed without repair, retries or additional model calls.
+
+No schema, graph, retrieval, privacy, public-contract or call-budget changes.
+The new fixture-domain tests in test_bounded_intent_alignment.py exercise actual
+service orchestration with scripted model replies. They demonstrate routing
+and fail-closed behavior but do not establish semantic model accuracy.
+Re-evaluate challenge-v1 into a new checkpoint as a regression run, not an
+independent challenge. Disclose the original result in PR7; do not overwrite
+it or tune against held-out cases. Freeze the candidate only after assessing
+the full development run, and then run the held-out split once.
+
+### Phase 4.2: deterministic verification and routing reliability
+
+The first Phase 4.1 regression completed 14/16 cases, with 12 correct outcomes
+out of 16 selected. Preserve that checkpoint and the independent Phase 4 result.
+The two routing failures received valid provider responses, but the old
+telemetry did not identify the precise local invariant violation.
+
+- The independent missing-details flag is applicable only if the locally
+  validated assessment contains missing labels. Log raw flag and applicability
+  separately; every other negative verification verdict still rejects the draft.
+- Local routing contradictions remain technical failures. Record only fixed
+  reason codes (e.g. clarification_has_query, missing_policy_decision,
+  invalid_clarification_format) and contract_invariant metadata, not raw model
+  outputs or exception text. Scope refusals and public error contracts are
+  unchanged.
+- A narrow static capability rule recognizes single, time-specific personal
+  appointment/booking/delivery slot requests. An unflagged, otherwise valid
+  clarification of such a standalone request can safely abstain instead of
+  soliciting personal details. The rule does not authorize retrieval, and
+  compound, policy-specific and context-dependent clarification cases retain
+  their existing routing.
+- Shorter scope instructions explicitly distinguish lack of evidence from
+  ambiguity and enforce mutually exclusive routing fields.
+
+Run the full unit suite and a new checkpoint for regression. Scripted provider
+tests demonstrate the deterministic checks, not future model response quality.
+Do not overwrite the original challenge or repeat tuning simply to improve its
+score. Evaluate all 48 development cases before freezing; held-out stays unused.

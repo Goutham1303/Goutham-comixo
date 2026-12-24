@@ -51,8 +51,8 @@ def local_draft_failure(
     return None
 
 
-def verdict_failure(verdict: BoundedVerification, *, claims: int, facts: int) -> str | None:
-    """Reject malformed lists as technical failures; never override a negative verdict."""
+def verdict_failure(verdict: BoundedVerification, *, claims: int, facts: int, missing_details_count: int) -> str | None:
+    """Reject malformed lists and every applicable negative verdict."""
     if len(verdict.supported) != claims or len(verdict.covered) != facts or claims < 1 or facts < 1:
         raise invalid_model("verify", "verification verdict count differs from draft or assessment")
     if not verdict.policy_compliant:
@@ -61,7 +61,8 @@ def verdict_failure(verdict: BoundedVerification, *, claims: int, facts: int) ->
         return "unsupported_claim"
     if not all(verdict.covered):
         return "uncovered_fact"
-    if not verdict.missing_parts_are_requests:
+    # A verdict about missing labels has no object when the validated draft has none.
+    if missing_details_count and not verdict.missing_parts_are_requests:
         return "invalid_missing_details"
     if not verdict.question_covered:
         return "incomplete_question_coverage"

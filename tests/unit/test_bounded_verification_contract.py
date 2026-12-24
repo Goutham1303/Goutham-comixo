@@ -61,7 +61,7 @@ class TestBoundedVerificationContract(unittest.TestCase):
                          "inconsistent_draft")
 
     def test_every_verdict_dimension_must_pass(self):
-        self.assertIsNone(verdict_failure(verdict(), claims=1, facts=1))
+        self.assertIsNone(verdict_failure(verdict(), claims=1, facts=1, missing_details_count=1))
         for changes, expected in [
             ({"supported": [False]}, "unsupported_claim"),
             ({"covered": [False]}, "uncovered_fact"),
@@ -69,12 +69,25 @@ class TestBoundedVerificationContract(unittest.TestCase):
             ({"question_covered": False}, "incomplete_question_coverage"),
             ({"policy_compliant": False}, "policy_violation"),
         ]:
-            self.assertEqual(verdict_failure(verdict(**changes), claims=1, facts=1), expected)
+            self.assertEqual(verdict_failure(verdict(**changes), claims=1, facts=1, missing_details_count=1), expected)
+
+    def test_empty_missing_details_flag_is_not_applicable(self):
+        self.assertIsNone(verdict_failure(verdict(missing_parts_are_requests=False),
+                                          claims=1, facts=1, missing_details_count=0))
+        for changes, expected in [
+            ({"supported": [False]}, "unsupported_claim"),
+            ({"covered": [False]}, "uncovered_fact"),
+            ({"question_covered": False}, "incomplete_question_coverage"),
+            ({"policy_compliant": False}, "policy_violation"),
+        ]:
+            self.assertEqual(verdict_failure(
+                verdict(missing_parts_are_requests=False, **changes),
+                claims=1, facts=1, missing_details_count=0), expected)
 
     def test_wrong_verdict_counts_are_technical_errors(self):
         for changes in ({"supported": []}, {"covered": [True, True]}):
             with self.assertRaises(ChatError) as caught:
-                verdict_failure(verdict(**changes), claims=1, facts=1)
+                verdict_failure(verdict(**changes), claims=1, facts=1, missing_details_count=1)
             self.assertEqual(caught.exception.code, "invalid_model_response")
 
     def test_strict_fields_required_and_diagnostics_are_redacted(self):

@@ -179,6 +179,7 @@ class Turn:
     context_metrics: dict[str, int | bool] | None = field(default=None, repr=False)
     evidence_metrics: dict[str, int | bool] | None = field(default=None, repr=False)
     assessment_metrics: dict[str, int | str] | None = field(default=None, repr=False)
+    retrieval_observer: Callable[[tuple[str, ...], tuple[str, ...]], None] | None = field(default=None, repr=False)
     bounded_retrieval_started: bool = False
     bounded_local_valid: bool = False
     bounded_verified: bool = False
@@ -466,9 +467,21 @@ def validate_resolve_scope(
     clarification = decision.clarification.strip()
 
     # Structural contradictions are technical failures, not evidence outcomes.
-    if (decision.action == "retrieve" and (not allowed or clarification)
-            or decision.action == "clarification" and (allowed or not clarification)
-            or decision.action == "refuse" and (allowed or clarification)):
+    routing_failure = None
+    if decision.action == "retrieve":
+        if not allowed:
+            routing_failure = "retrieve_missing_query"
+        elif clarification:
+            routing_failure = "retrieve_has_clarification"
+    elif decision.action == "clarification":
+        if allowed:
+            routing_failure = "clarification_has_query"
+        elif not clarification:
+            routing_failure = "clarification_missing_text"
+    elif decision.action == "refuse" and (allowed or clarification):
+        routing_failure = "refuse_has_route_content"
+    if routing_failure is not None:
+        turn.resolution_reason = routing_failure
         raise invalid_model("resolve_scope", "inconsistent routing fields")
 
     checked_queries = (original, resolved, allowed, prepared_followup or "")
@@ -514,13 +527,33 @@ def validate_resolve_scope(
         if has_flags:
             turn.resolution = "restricted"
             return {"scope": scoped, "question": "", "query": ""}
-        safe = safe_bounded_clarification(clarification, turn)
+        try:
+            safe = safe_bounded_clarification(clarification, turn)
+        except ChatError:
+            turn.resolution_reason = "invalid_clarification_format"
+            raise
+        # A clear, standalone personal slot-status question cannot be answered
+        # by obtaining more personal details. Only this narrow static limit
+        # can replace an otherwise valid, unflagged clarification.
+        if not resolved and not state.get("history") and not state.get("history_omitted"):
+            reason = static_evidence_limit(original)
+            if reason == "personal_live_slot_unavailable":
+                turn.resolution = "verbatim"
+                turn.resolution_reason = "static_source_limit_no_clarification"
+                turn.assessment_metrics = {
+                    "assessment_outcome": "insufficient_evidence",
+                    "assessment_status": "skipped_static_source_limit",
+                    "assessment_reason": reason,
+                }
+                return {"scope": scoped, "question": original, "query": "",
+                        "static_evidence_limit": reason}
         turn.resolution = "clarification"
         # Scope must be absent so finish() returns clarification, not refusal.
         return {"question": "", "query": "", "clarification": safe}
 
     if not allowed:
         if not has_flags:
+            turn.resolution_reason = "missing_policy_decision"
             raise invalid_model("resolve_scope", "no policy decision")
         turn.resolution = "restricted"
         return {"scope": scoped, "question": "", "query": ""}
@@ -580,7 +613,12 @@ def resolve_scope(state: State, turn: Turn) -> State:
     if prepared_followup:
         data["prepared_followup_question"] = prepared_followup
     decision = turn.ask("resolve_scope", prompts.RESOLVE_SCOPE, ResolveScopeDecision, data)
-    return validate_resolve_scope(state, turn, decision, prepared_followup=prepared_followup)
+    try:
+        return validate_resolve_scope(state, turn, decision, prepared_followup=prepared_followup)
+    except ChatError as exc:
+        if exc.code == "invalid_model_response" and turn.calls and turn.calls[-1]["stage"] == "resolve_scope":
+            turn.calls[-1]["structured_failure_kind"] = "contract_invariant"
+        raise
 
 
 def after_resolve_scope(state: State) -> str:
@@ -610,6 +648,9 @@ def bounded_retrieve(state: State, turn: Turn) -> State:
         doc_id=getattr(turn.retriever, "doc_id", None),
     )
     turn.evidence_metrics = prepared.metrics
+    if turn.retrieval_observer is not None:
+        turn.retrieval_observer(tuple(hit.chunk_id for hit in hits),
+                                tuple(hit.chunk_id for hit in prepared.evidence.values()))
     record_retrieval_debug(state, turn, prepared.evidence)
     return {"evidence": prepared.evidence}
 
@@ -924,7 +965,8 @@ def verify(state: State, turn: Turn) -> State:
     metrics = {"local_validation_status": "passed"}
     try:
         verdict = turn.ask("verify", prompts.BOUNDED_VERIFY, BoundedVerification, data)
-        failure = verdict_failure(verdict, claims=len(claims), facts=len(facts))
+        failure = verdict_failure(verdict, claims=len(claims), facts=len(facts),
+                                  missing_details_count=len(assessment.missing_details))
     except ChatError as exc:
         turn.verification_metrics = {
             **metrics, "verification_status": "technical_error", "verification_failure_reason": exc.code,
@@ -939,6 +981,7 @@ def verify(state: State, turn: Turn) -> State:
         "unsupported_claim_count": verdict.supported.count(False),
         "uncovered_part_count": verdict.covered.count(False),
         "missing_parts_are_requests": verdict.missing_parts_are_requests,
+        "missing_parts_check_applicable": bool(assessment.missing_details),
         "question_covered": verdict.question_covered,
         "policy_compliant": verdict.policy_compliant,
     }
