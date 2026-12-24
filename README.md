@@ -49,6 +49,10 @@ Use the configuration names in the project's sample environment file where avail
 
 The original Cookr PDF and its Qdrant index are separate setup inputs. To use the pinned-corpus demo, obtain the exact PDF recorded in `evals/corpus.json`, place it in `data/raw/`, and prepare the development index using the indexing runbook. The Git checkout alone does not provision a database, a cloud index, or provider access.
 
+## Embed the customer chat
+
+Use the [widget guide](cookr_widget/README.md) to launch the floating, chat-only experience on another website. It uses the pinned Cookr index and opens with `?site=cookr`.
+
 ## Run Cloud Studio
 
 From the repository root:

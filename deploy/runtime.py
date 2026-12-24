@@ -69,18 +69,25 @@ def verify_artifacts(root=INPUT_ROOT, manifest=MANIFEST_PATH):
     return verify_release_plan(load_index_input(root, manifest, contract), root)
 
 
+def verify_checkpoint_schema(service, *, include_widget=False):
+    try:
+        with service.threads.pool.connection(timeout=5) as conn, conn.transaction():
+            conn.execute("SET LOCAL statement_timeout = '5s'")
+            for table in ("cookr_chat_threads", "cookr_chat_receipts", "cookr_chat_scope_events",
+                          "checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+                if conn.execute("SELECT to_regclass(%s) IS NULL AS missing", (table,)).fetchone()["missing"]:
+                    raise IndexingError("missing table")
+            if include_widget:
+                conn.execute("SELECT site_key, index_fingerprint, frame_origins FROM cookr_widget_sites LIMIT 0")
+                conn.execute("SELECT flagged_parts FROM cookr_chat_scope_events LIMIT 0")
+    except Exception:  # noqa: BLE001 - never emit database connection details
+        raise IndexingError("Checkpoint or widget registry schema is unavailable. Run the database setup.") from None
+
+
 @contextmanager
 def staging_service():
     with live_service() as service:
-        try:
-            with service.threads.pool.connection(timeout=5) as conn, conn.transaction():
-                conn.execute("SET LOCAL statement_timeout = '5s'")
-                for table in ("cookr_chat_threads", "cookr_chat_receipts", "cookr_chat_scope_events",
-                              "checkpoints", "checkpoint_blobs", "checkpoint_writes"):
-                    if conn.execute("SELECT to_regclass(%s) IS NULL AS missing", (table,)).fetchone()["missing"]:
-                        raise IndexingError("missing table")
-        except Exception:  # noqa: BLE001 - never emit database connection details
-            raise IndexingError("Staging checkpoint schema is unavailable. Check the migration Job.") from None
+        verify_checkpoint_schema(service)
         yield service
 
 

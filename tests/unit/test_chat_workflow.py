@@ -1237,3 +1237,27 @@ def test_timed_observations_keep_retrieval_and_repairs_in_execution_order():
     assert children[0].data["output"][0]["source_text"] == FACT
     assert children[3].data["output"]["supported"] == [False]
     assert children[5].data["output"]["supported"] == [True]
+
+
+@pytest.mark.parametrize("stage", ["resolve", "assess"])
+def test_scoped_clarification_replaces_restricted_health_claim(stage):
+    class Model(Models):
+        def ask(self, current, instructions, schema, data, turn):
+            if current == stage:
+                if current == "resolve":
+                    return schema(action="clarification", text="Do you mean the meal that boosts immunity?")
+                return schema(outcome="clarification", supported_facts=[], requested_details=[],
+                              clarification="Do you mean the meal that boosts immunity?")
+            if current == "scope":
+                return schema(in_scope_question=data["question"], outside_scope=False, restricted_health=False,
+                              restricted_financials=False, flagged_parts=[])
+            return super().ask(current, instructions, schema, data, turn)
+
+    chat, _, _ = service(model=Model())
+    chat.enforce_scope = True
+    history = [Message(role="user", content="Compare Cookr meals.")] if stage == "resolve" else []
+    result = chat.run("owner", ChatRequest(question="What do you mean by that one?"), uuid4(), prior_turns=history)
+
+    assert result.outcome == "clarification"
+    assert result.text == "Which meal or ingredient are you asking about?"
+    assert result.presentation.message == result.text and not result.citations
