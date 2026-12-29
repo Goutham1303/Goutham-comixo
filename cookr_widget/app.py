@@ -1,4 +1,4 @@
-"""Public, chat-only entry point for the pinned Cookr knowledge base."""
+"""Public chat widget for dynamically registered, versioned site knowledge bases."""
 
 import asyncio
 import hashlib
