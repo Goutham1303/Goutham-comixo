@@ -57,7 +57,7 @@ DEV_COLLECTION = (
     "dev_docs_v_6854073d83d875f82346606d2a4566b20ec4702ad84ac3c019b0982723869995"
 )
 LOG = logging.getLogger(__name__)
-MODEL_STAGES = {"resolve", "assess", "rewrite", "generate", "assess_generate", "validate", "verify"}
+MODEL_STAGES = {"resolve_scope", "resolve", "assess", "rewrite", "generate", "assess_generate", "validate", "verify"}
 DELIVERY_ROLE = "delivery-role"
 DELIVERY_ALIASES = re.compile(r"\b(?:drivers?|riders?|delivery[\s-]+partners?)(?:['’]s)?\b", re.IGNORECASE)
 COVERAGE_ALIASES = re.compile(r"\bcovers?\b", re.IGNORECASE)

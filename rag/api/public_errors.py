@@ -59,7 +59,7 @@ def public_error_response(request, exc):
     # Keep retry advice in the standard HTTP header only.
     # Reject malformed, non-finite or unreasonable hints.
     delay = getattr(exc, "retry_after", None)
-    if (exc.status in (429, 503) and type(delay) in (int, float)
+    if (exc.status in (429, 503) and (type(delay) is int or type(delay) is float)
             and 0 <= delay <= 86400):
         seconds = math.ceil(delay)
         headers["Retry-After"] = str(seconds)
