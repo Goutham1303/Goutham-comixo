@@ -1,6 +1,6 @@
 # Comixo Agentic RAG
 
-Comixo is a document question-answering project built around a versioned Cookr knowledge-base PDF. It retrieves passages from the selected document, drafts a grounded answer, and checks its claims and citations before returning it. The system can also answer only the supported parts of a question, ask for clarification, or report insufficient evidence.
+Comixo is a document question-answering project for multiple registered sites and their versioned PDF or Markdown knowledge bases. It retrieves passages from the selected document, drafts a grounded answer, and checks its claims and citations before returning it. The system can also answer only the supported parts of a question, ask for clarification, or report insufficient evidence.
 
 Cloud Studio provides a local browser interface for the pinned Cookr corpus and for additional text PDF and UTF-8 Markdown uploads. PDF answers cite physical pages. Markdown answers cite the filename and section heading when available.
 
@@ -8,10 +8,10 @@ Cloud Studio provides a local browser interface for the pinned Cookr corpus and 
 
 Prerequisites are Git and Python 3.12 with the Windows Python launcher. Cloud-backed features also require your own development service credentials.
 
-Clone the document-uploads branch and install the locked dependencies in PowerShell:
+Clone the development branch and install the locked dependencies in PowerShell:
 
 ```powershell
-git clone --branch feature/document-uploads https://github.com/Goutham1303/Goutham-comixo.git
+git clone --branch dev https://github.com/Goutham1303/Goutham-comixo.git
 Set-Location .\Goutham-comixo
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install uv
@@ -51,7 +51,9 @@ The original Cookr PDF and its Qdrant index are separate setup inputs. To use th
 
 ## Embed the customer chat
 
-Use the [widget guide](cookr_widget/README.md) to launch the floating, chat-only experience on another website. It uses the pinned Cookr index and opens with `?site=cookr`.
+Use the [widget guide](cookr_widget/README.md) to publish an approved PDF or Markdown guide and embed the floating chat on another website. A site key, such as `?site=cookr` or `?site=firstclub`, selects the active published version in Neon's `cookr_widget_sites` registry. The widget uses versioned chunks in Qdrant's `cookr_widget_corpora_v1` collection and scopes searches to the registered document ID. Widget sessions are bound to the site and corpus version. When available, citations include approved source URLs from the published chunks.
+
+The public widget does not require the local pinned Cookr artifacts. The pinned corpus remains available for the internal Studio and evaluation workflows. Configure the widget origin, exact allowed frame origins, and signing secret using the settings in `.env.example` and the widget guide.
 
 ## Run Cloud Studio
 
@@ -69,7 +71,7 @@ Studio is intended for local development. The separate authenticated API has its
 
 1. **Ingest.** Extract and chunk document text while retaining source metadata such as PDF pages and headings. Index dense Gemini embeddings and sparse BM25 representations in Qdrant.
 2. **Retrieve.** Resolve conversational references when needed. Search the selected corpus using dense similarity and BM25, combine results with DBSF in Cloud Studio, and select up to five evidence passages.
-3. **Answer and verify.** The LangGraph workflow assesses evidence, optionally rewrites the search query once, then drafts supported claims. It checks citation IDs and quotations locally and uses a separate model call for semantic verification.
+3. **Answer and verify.** LangGraph uses local citation and quotation checks and separate semantic verification. In versions that support `CHAT_WORKFLOW_MODE`, `bounded` is the default: Resolve + Scope, Assess + Generate, and independent Verify, with at most three serving chat calls and no retries or repair loops. The `legacy` workflow assesses evidence, can rewrite the search query once, and drafts and verifies supported claims in separate stages. Legacy-only versions do not use the workflow-mode setting.
 4. **Return and record.** The API returns citations with the outcome. Neon stores conversation state and request receipts, and Langfuse can record execution traces.
 
 ## Tests and evaluation

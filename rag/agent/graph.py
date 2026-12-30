@@ -1102,7 +1102,7 @@ def finish(state, turn):
         outcome = "clarification"
         presentation.message = state["clarification"]
         if turn.scope_enabled and has_restricted_health(presentation.message):
-            presentation.message = "Which meal or ingredient are you asking about?"
+            presentation.message = SAFE_CLARIFICATION
     elif not state.get("valid") or (
         turn.execution.bounded and (not turn.bounded_verified or turn.execution.logical_calls != 3)
     ):
