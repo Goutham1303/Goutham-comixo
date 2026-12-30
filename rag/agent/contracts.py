@@ -78,6 +78,15 @@ class ScopeDecision(StrictModel):
     flagged_parts: list[FlaggedPart] = Field(max_length=16)
 
 
+class ResolveScopeDecision(ScopeDecision):
+    """Single pre-retrieval classification; no evidence or answer content."""
+
+    action: Literal["retrieve", "clarification", "refuse"]
+    # Empty for a standalone request; otherwise resolve all original asks.
+    resolved_query: str = Field(max_length=2000)
+    clarification: str = Field(max_length=300)
+
+
 class Rewrite(StrictModel):
     query: str = Field(max_length=2000)
 
@@ -122,8 +131,32 @@ class AssessedDraft(StrictModel):
     draft: Draft | None
 
 
+class GroundedFact(StrictModel):
+    """One concise, answer-ready fact and its exact source quotations."""
+
+    text: ShortText
+    sources: list[Excerpt] = Field(min_length=1, max_length=EVIDENCE_LIMIT)
+
+
+class BoundedAssessedDraft(StrictModel):
+    """Call 2 fact bank: write each grounded statement once, then select it."""
+
+    outcome: Outcome
+    facts: list[GroundedFact] = Field(max_length=8)
+    answer_order: list[Annotated[int, Field(ge=0)]] = Field(max_length=8)
+    missing_details: list[ShortText] = Field(max_length=8)
+    clarification: str = Field(max_length=300)
+
+
 class Verification(StrictModel):
     # The graph checks exact lengths against the current draft and assessment.
     supported: list[bool]
     covered: list[bool]
     missing_parts_are_requests: bool
+
+
+class BoundedVerification(Verification):
+    """Independent verdict for the permitted question, not just the draft."""
+
+    question_covered: bool
+    policy_compliant: bool
